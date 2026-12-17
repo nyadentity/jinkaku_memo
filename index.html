@@ -45,7 +45,7 @@ const { useState, useEffect, useRef } = React;
 
 const STORAGE_KEY = "jinkaku-sns-v1"; // legacy localStorage key (for migration)
 const DRAFT_KEY = "jinkaku-sns-draft"; // localStorage key for in-progress compose + active member
-const APP_VERSION = "1.3"; // user-facing version, shown under 概要; bump on each update
+const APP_VERSION = "2.0"; // user-facing version, shown under 概要; bump on each update
 const LAST_BACKUP_KEY = "jinkaku-sns-last-backup"; // localStorage: timestamp of last file export
 const BACKUP_REMIND_DAYS = 7; // remind to export a backup after this many days
 const PALETTE = ["#a89ce0","#8fbce8","#7fd1bf","#f3a8b8","#f5cf8f","#f3b0d4","#8fd6de","#b3d98f","#f5c19a","#cfa8e0"];
@@ -191,6 +191,18 @@ function PollView({ poll, alters, onVote }) {
   );
 }
 
+function AutoTextarea({ value, style, ...rest }) {
+  // 入力量に合わせて高さが自動で伸びるテキストエリア
+  const ref = useRef(null);
+  React.useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = (el.scrollHeight + (el.offsetHeight - el.clientHeight)) + "px";
+  }, [value]);
+  return <textarea ref={ref} value={value} style={{ ...style, resize: "none", overflow: "hidden" }} {...rest} />;
+}
+
 function Avatar({ alter, size = 40 }) {
   if (alter.image) {
     return (
@@ -234,6 +246,10 @@ function CircleCropper({ src, onCancel, onDone }) {
       setScale(base);
       setOffset({ x: 0, y: 0 });
       imgRef.current = img;
+    };
+    img.onerror = () => {
+      alert("この写真は読み込めませんでした。iPhoneのHEIC形式などが原因のことがあります。\n\n・別の写真を試す\n・スクリーンショットを撮ってそれを選ぶ\n・設定 > カメラ > フォーマット を「互換性優先」にして撮り直す\nのいずれかをお試しください。");
+      onCancel();
     };
     img.src = src;
   }, [src]);
@@ -712,7 +728,8 @@ function App() {
   }
 
   function handleImageFile(file, setter) {
-    if (!file || !file.type.startsWith("image/")) return;
+    if (!file) return;
+    if (file.type && !file.type.startsWith("image/")) return;
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
@@ -731,19 +748,30 @@ function App() {
         canvas.getContext("2d").drawImage(img, 0, 0, width, height);
         setter(canvas.toDataURL("image/jpeg", 0.4));
       };
+      img.onerror = () => {
+        alert("この写真は読み込めませんでした。iPhoneのHEIC形式などが原因のことがあります。別の写真か、スクリーンショットを撮ってそれを選んでみてください。");
+      };
       img.src = reader.result;
+    };
+    reader.onerror = () => {
+      alert("この写真を読み込めませんでした。別の写真を選んでみてください。");
     };
     reader.readAsDataURL(file);
   }
 
   // Open the in-app circular cropper for an icon image; onDone receives the cropped data URL
   function openIconCropper(file, onDone) {
-    if (!file || !file.type.startsWith("image/")) return;
+    if (!file) return;
+    // iOS sometimes hands over picked photos with an empty MIME type — accept those too.
+    if (file.type && !file.type.startsWith("image/")) return;
     const reader = new FileReader();
     reader.onload = () => {
       setCropSrc(reader.result);
       // store callback in a wrapper so setState keeps the function
       setCropCb(() => onDone);
+    };
+    reader.onerror = () => {
+      alert("この写真を読み込めませんでした。別の写真を選ぶか、スクリーンショットを撮ってそれを選んでみてください。");
     };
     reader.readAsDataURL(file);
   }
@@ -873,7 +901,9 @@ function App() {
   function saveEditPost() {
     if (!editPostDraft.trim() && !editPostImage) return;
     const tags = editPostTags.split(/[,\s、]+/).map(t => t.trim()).filter(Boolean);
-    setPosts(prev => prev.map(p => p.id === editingPostId ? { ...p, content: editPostDraft.trim(), tags, image: editPostImage || null } : p));
+    setPosts(prev => prev.map(p => p.id === editingPostId
+      ? { ...p, content: editPostDraft.trim(), tags, image: editPostImage || null }
+      : p));
     cancelEditPost();
   }
 
@@ -1344,7 +1374,7 @@ function App() {
               {activeAlter.name} として投稿
             </div>
           </div>
-          <textarea
+          <AutoTextarea
             value={draft}
             onChange={e => setDraft(e.target.value)}
             onKeyDown={e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) post(); }}
@@ -1528,7 +1558,11 @@ function App() {
                     )}                    <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
                       <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
                         <span style={{ fontWeight: 700, color: alter.color || p.alterColor, fontSize: 14 }}>{alter.name || p.alterName}</span>
-                        <span style={{ fontSize: 11, color: "#00000033" }}>{formatDateLabel(dateKey(p.ts))} {formatTime(p.ts)}</span>
+                        <button onClick={() => editingSwitchId === p.id ? setEditingSwitchId(null) : startEditSwitchTime(p)} style={{
+                          border: "none", background: "transparent", color: "#00000055",
+                          fontSize: 11, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
+                          textDecoration: "underline", textDecorationColor: "#00000022", padding: 0,
+                        }}>{formatDateLabel(dateKey(p.ts))} {formatTime(p.ts)}</button>
                         {p.bookmarked && (
                           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#00000055" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ alignSelf: "center" }} aria-label="ブックマーク">
                             <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
@@ -1584,9 +1618,25 @@ function App() {
                         </div>
                       )}
                     </div>
+                    {editingSwitchId === p.id && (
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
+                        <input type="datetime-local" value={switchTsDraft} onChange={e => setSwitchTsDraft(e.target.value)} style={{
+                          fontSize: 12, border: "1px solid #00000018", borderRadius: 8, padding: "4px 8px",
+                          color: "#2d2a3a", fontFamily: "inherit", background: "#ffffff",
+                        }} />
+                        <button onClick={() => { setEditingSwitchId(null); setSwitchTsDraft(""); }} style={{
+                          fontSize: 12, padding: "5px 12px", borderRadius: 10, border: "1px solid #00000014",
+                          background: "transparent", color: "#00000077", cursor: "pointer", fontFamily: "inherit",
+                        }}>キャンセル</button>
+                        <button onClick={() => saveSwitchTime(p.id)} style={{
+                          fontSize: 12, padding: "5px 12px", borderRadius: 10, border: "none",
+                          background: "#e6e6e6", color: "#2d2a3a", fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
+                        }}>保存</button>
+                      </div>
+                    )}
                     {editingPostId === p.id ? (
                       <div style={{ marginTop: 4 }}>
-                        <textarea
+                        <AutoTextarea
                           value={editPostDraft}
                           onChange={e => setEditPostDraft(e.target.value)}
                           rows={3}
@@ -1735,7 +1785,7 @@ function App() {
                                 </div>
                                 {editingReplyKey === replyKey ? (
                                   <div style={{ marginTop: 4 }}>
-                                    <textarea
+                                    <AutoTextarea
                                       value={editReplyDraft}
                                       onChange={e => setEditReplyDraft(e.target.value)}
                                       rows={2}
@@ -1783,7 +1833,7 @@ function App() {
                             </button>
                           ))}
                         </div>
-                        <textarea
+                        <AutoTextarea
                           value={replyDraft}
                           onChange={e => setReplyDraft(e.target.value)}
                           onKeyDown={e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) sendReply(p.id); }}
@@ -2300,7 +2350,7 @@ function App() {
                   メンバー別の投稿割合（全{memberTotal}件）
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  {memberCounts.map(({ alter: a, count }) => (
+                  {memberCounts.map(({ alter: a, count }, mi) => (
                     <div key={a.id} style={{ display: "flex", alignItems: "center", gap: 8 }}>
                       <Avatar alter={a} size={24} />
                       <div style={{ flex: 1, minWidth: 0 }}>
@@ -2542,7 +2592,7 @@ function App() {
               <div style={{ marginBottom: 6, fontSize: 13, fontWeight: 700, color: "#2d2a3a" }}>ストレージ使用量の目安</div>
               <div style={{ fontSize: 12, color: "#00000066", lineHeight: 1.9 }}>
                 テキストのみの投稿：1万件で約2〜5MB程度<br />
-                画像つきの投稿：1,000枚で約30〜80MB程度（現在の画質設定）<br />
+                画像つきの投稿：1,000枚で約30〜80MB程度<br />
                 いずれも端末の空き容量の範囲で保存できます。
               </div>
             </div>
