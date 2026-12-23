@@ -45,11 +45,25 @@ const { useState, useEffect, useRef } = React;
 
 const STORAGE_KEY = "jinkaku-sns-v1"; // legacy localStorage key (for migration)
 const DRAFT_KEY = "jinkaku-sns-draft"; // localStorage key for in-progress compose + active member
-const APP_VERSION = "2.0"; // user-facing version, shown under 概要; bump on each update
+const APP_VERSION = "3.2"; // user-facing version, shown under 概要; bump on each update
 const LAST_BACKUP_KEY = "jinkaku-sns-last-backup"; // localStorage: timestamp of last file export
 const BACKUP_REMIND_DAYS = 7; // remind to export a backup after this many days
 const PALETTE = ["#a89ce0","#8fbce8","#7fd1bf","#f3a8b8","#f5cf8f","#f3b0d4","#8fd6de","#b3d98f","#f5c19a","#cfa8e0"];
 const DEFAULT_STATS_ORDER = ["yearly", "monthly", "members", "timeofday", "weekday"];
+
+const MENU_ITEMS = [["timeline", "タイムライン"], ["talk", "トーク"], ["members", "メンバー"], ["search", "検索"], ["stats", "統計"], ["bookmarks", "ブックマーク"], ["trash", "ごみ箱"], ["settings", "設定"], ["data", "バックアップ/概要"]];
+const DEFAULT_MENU = { order: MENU_ITEMS.map(([k]) => k), hidden: [] };
+
+// 保存された並びから知らない項目を除き、足りない項目を補う。locked は隠せない項目
+function normalizeOrder(saved, defaults, locked) {
+  const all = defaults.order;
+  const order = Array.isArray(saved && saved.order) ? saved.order.filter((k, i, a) => all.includes(k) && a.indexOf(k) === i) : [];
+  all.forEach((k, i) => { if (!order.includes(k)) order.splice(i, 0, k); });
+  const hidden = Array.isArray(saved && saved.hidden) ? saved.hidden.filter(k => all.includes(k) && k !== locked) : [];
+  return { order, hidden };
+}
+// 「設定」は隠せない（戻せなくなるため）
+const normalizeMenu = m => normalizeOrder(m, DEFAULT_MENU, "settings");
 
 const IDB_NAME = "jinkaku-sns-db";
 const IDB_STORE = "state";
@@ -100,19 +114,30 @@ function normalizeState(data) {
   let statsOrder = Array.isArray(data && data.statsOrder) ? data.statsOrder.filter(k => DEFAULT_STATS_ORDER.includes(k)) : [];
   DEFAULT_STATS_ORDER.forEach(k => { if (!statsOrder.includes(k)) statsOrder.push(k); });
   return {
-    alters: (data && data.alters) || [],
+    alters: ((data && data.alters) || []).map(({ folderId, ...a }) => a), // 以前のフォルダ番号は取り除く
     posts: (data && data.posts) || [],
     statsOrder,
     trash: (data && Array.isArray(data.trash)) ? data.trash : [],
+    menu: normalizeMenu(data && data.menu),
   };
 }
 
+// iOSではDBの接続が一時的に切れることがあるため、つなぎ直して再試行する
+async function withDbRetry(fn) {
+  for (let i = 0; ; i++) {
+    try { return await fn(); }
+    catch (err) {
+      if (i >= 2) throw err;
+      _dbPromise = null;
+      await new Promise(r => setTimeout(r, 300 * (i + 1)));
+    }
+  }
+}
+
 async function loadInitialState() {
-  // 1. Try IndexedDB first
-  try {
-    const idbData = await idbLoad();
-    if (idbData) return normalizeState(idbData);
-  } catch {}
+  // 1. Try IndexedDB first. 読めなかったときは例外のまま返す（空のデータで上書きしないため）
+  const idbData = await withDbRetry(idbLoad);
+  if (idbData) return normalizeState(idbData);
 
   // 2. Migrate from legacy localStorage if present
   try {
@@ -197,8 +222,10 @@ function AutoTextarea({ value, style, ...rest }) {
   React.useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+    const box = el.closest("[data-scroll]"), top = box ? box.scrollTop : 0;
     el.style.height = "auto";
     el.style.height = (el.scrollHeight + (el.offsetHeight - el.clientHeight)) + "px";
+    if (box) box.scrollTop = top;
   }, [value]);
   return <textarea ref={ref} value={value} style={{ ...style, resize: "none", overflow: "hidden" }} {...rest} />;
 }
@@ -385,6 +412,1386 @@ function CircleCropper({ src, onCancel, onDone }) {
   );
 }
 
+function tsToLocalInput(ts) {
+  const d = new Date(ts);
+  const pad = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function parseLocalInput(s) {
+  // datetime-local value: "YYYY-MM-DDTHH:MM" (seconds optional). iOS Safari fails
+  // to parse this via new Date(), so build the Date from parts manually.
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(s || "");
+  if (!m) return NaN;
+  const d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], m[6] ? +m[6] : 0);
+  return d.getTime();
+}
+
+// ===== トーク =====
+// 保存先は投稿と同じDB・同じストアで、キーだけ別（DBのバージョンは変えない）。
+//   "talk:index"       … ルーム情報、ごみ箱
+//   "talk:room:<id>"   … ルームごとの発言（変更のあったルームだけ書き込む）
+const TALK_INDEX_KEY = "talk:index";
+const TALK_ROOM_PREFIX = "talk:room:";
+const TALK_DRAFTS_KEY = "jinkaku-talk-drafts";
+const DAY_MS = 24 * 60 * 60 * 1000;
+const TALK_PAGE = 150; // 一度に表示する発言数
+const EMPTY_TALK = { rooms: [], ghosts: {}, trash: [], msgs: {} };
+
+const TALK_BG = "#fbfaf8";
+const TALK_FONT = "'Hiragino Kaku Gothic ProN', 'Noto Sans JP', sans-serif";
+
+// 使う項目だけを残す（v2.1の背景・フォント・文字サイズは廃止）
+function talkStyle(st) {
+  const { colors, hideName, hideIcon, hideTime } = st || {};
+  return { colors: colors || {}, hideName: !!hideName, hideIcon: !!hideIcon, hideTime: !!hideTime };
+}
+
+function normalizeTalk(src) {
+  const d = src && typeof src === "object" ? src : {};
+  const arr = v => (Array.isArray(v) ? v : []);
+  const rooms = arr(d.rooms).filter(r => r && r.id).map(({ folderId, ...r }) => ({
+    ...r, name: r.name || "", memberIds: arr(r.memberIds), rightIds: arr(r.rightIds), style: talkStyle(r.style),
+  }));
+  const msgs = {};
+  rooms.forEach(r => { msgs[r.id] = arr(d.msgs && d.msgs[r.id]).filter(m => m && m.id); });
+  const cutoff = Date.now() - DAY_MS;
+  return {
+    rooms, msgs,
+    ghosts: d.ghosts && typeof d.ghosts === "object" ? d.ghosts : {},
+    trash: arr(d.trash).filter(t => t && t.deletedAt >= cutoff),
+  };
+}
+
+async function loadTalk() {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, "readonly");
+    const store = tx.objectStore(IDB_STORE);
+    let index = null;
+    const msgs = {};
+    const req = store.get(TALK_INDEX_KEY);
+    req.onsuccess = () => {
+      index = req.result || null;
+      ((index && index.rooms) || []).forEach(r => {
+        const q = store.get(TALK_ROOM_PREFIX + r.id);
+        q.onsuccess = () => { msgs[r.id] = q.result || []; };
+      });
+    };
+    tx.oncomplete = () => resolve(normalizeTalk({ ...(index || {}), msgs }));
+    tx.onerror = tx.onabort = () => reject(tx.error);
+  });
+}
+
+async function saveTalk(prev, next) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, "readwrite");
+    const store = tx.objectStore(IDB_STORE);
+    const { msgs, ...index } = next;
+    store.put(index, TALK_INDEX_KEY);
+    Object.keys(msgs).forEach(id => {
+      if (msgs[id] !== prev.msgs[id]) store.put(msgs[id], TALK_ROOM_PREFIX + id);
+    });
+    Object.keys(prev.msgs).forEach(id => { if (!msgs[id]) store.delete(TALK_ROOM_PREFIX + id); });
+    tx.oncomplete = () => resolve();
+    tx.onerror = tx.onabort = () => reject(tx.error);
+  });
+}
+
+function useTalkStore() {
+  const [talk, setTalk] = useState(EMPTY_TALK);
+  const [status, setStatus] = useState("loading"); // loading | ready | error
+  const [saveError, setSaveError] = useState(false);
+  const savedRef = useRef(EMPTY_TALK);
+  const talkRef = useRef(talk);
+  talkRef.current = talk;
+
+  useEffect(() => {
+    let cancelled = false;
+    withDbRetry(loadTalk).then(t => {
+      if (cancelled) return;
+      savedRef.current = t;
+      setTalk(t);
+      setStatus("ready");
+    }).catch(() => { if (!cancelled) setStatus("error"); }); // 読めなかったときは保存もしない（上書き防止）
+    return () => { cancelled = true; };
+  }, []);
+
+  function persist() {
+    const next = talkRef.current;
+    if (next === savedRef.current) return;
+    saveTalk(savedRef.current, next)
+      .then(() => { savedRef.current = next; setSaveError(false); })
+      .catch(() => setSaveError(true));
+  }
+
+  useEffect(() => {
+    if (status !== "ready") return;
+    const t = setTimeout(persist, 300);
+    return () => clearTimeout(t);
+  }, [talk, status]);
+
+  useEffect(() => {
+    if (status !== "ready") return;
+    const flush = () => { if (document.visibilityState === "hidden") persist(); };
+    document.addEventListener("visibilitychange", flush);
+    window.addEventListener("pagehide", persist);
+    return () => {
+      document.removeEventListener("visibilitychange", flush);
+      window.removeEventListener("pagehide", persist);
+    };
+  }, [status]);
+
+  function replaceTalk(data) {
+    setTalk(data ? normalizeTalk(data) : EMPTY_TALK);
+    setStatus("ready");
+  }
+  return { talk, setTalk, status, saveError, replaceTalk };
+}
+
+// ---- 小物 ----
+function hexRgb(hex) {
+  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(hex || "");
+  return m ? [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)] : [153, 153, 153];
+}
+// メンバーの色をアプリの背景色に重ねた色
+function tint(hex, amount) {
+  const base = hexRgb(TALK_BG);
+  return "#" + hexRgb(hex).map((c, i) => Math.round(base[i] + (c - base[i]) * amount).toString(16).padStart(2, "0")).join("");
+}
+function isDark(hex) {
+  const [r, g, b] = hexRgb(hex);
+  return (r * 299 + g * 587 + b * 114) / 1000 < 135;
+}
+// 既定は投稿欄と同じ「淡い地色＋細い枠」。色を選んだ人はその色で塗る
+function talkBubble(room, alterId, who) {
+  const custom = room.style.colors && room.style.colors[alterId];
+  if (custom) return { bg: custom, border: custom, fg: isDark(custom) ? "#ffffff" : "#3a3548" };
+  return { bg: tint(who.color, 0.06), border: tint(who.color, 0.2), fg: "#3a3548" };
+}
+function talkRoomName(room, byId) {
+  if (room.name) return room.name;
+  const names = room.memberIds.map(id => byId[id]).filter(Boolean).map(a => a.name);
+  return names.length ? names.join("、") : "無題のトーク";
+}
+function talkWho(byId, id) {
+  return byId[id] || { id, name: "不明", color: "#999999", emoji: "" };
+}
+
+// 画像ファイルを縮小してデータURLにする（透過部分は白）
+function readTalkImage(file, maxDim, quality, done) {
+  if (!file || (file.type && !file.type.startsWith("image/"))) return;
+  const fail = () => alert("この写真は読み込めませんでした。別の写真か、スクリーンショットを撮ってそれを選んでみてください。");
+  const reader = new FileReader();
+  reader.onerror = fail;
+  reader.onload = () => {
+    const img = new Image();
+    img.onerror = fail;
+    img.onload = () => {
+      const s = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const w = Math.max(1, Math.round(img.width * s)), h = Math.max(1, Math.round(img.height * s));
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      done(c.toDataURL("image/jpeg", quality), w, h);
+    };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+async function shareTalkFiles(files) {
+  if (navigator.canShare && navigator.canShare({ files })) {
+    try { await navigator.share({ files }); return; }
+    catch (err) { if (err && err.name === "AbortError") return; }
+  }
+  files.forEach((f, i) => setTimeout(() => {
+    const url = URL.createObjectURL(f);
+    const a = document.createElement("a");
+    a.href = url; a.download = f.name; a.rel = "noopener";
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }, i * 300));
+}
+
+// キーボードを除いた「実際に見えている範囲」を返す（iOS対策）
+function useViewportBox() {
+  const read = () => {
+    const v = window.visualViewport;
+    if (!v) return { top: 0, height: window.innerHeight, kb: false };
+    return { top: v.offsetTop, height: v.height, kb: window.innerHeight - v.height > 120 };
+  };
+  const [box, setBox] = useState(read);
+  useEffect(() => {
+    const v = window.visualViewport;
+    const on = () => {
+      if (v && v.scale > 1.01) return; // ピンチ拡大中は追従しない
+      setBox(p => {
+        const n = read();
+        return p.top === n.top && p.height === n.height && p.kb === n.kb ? p : n;
+      });
+    };
+    const target = v || window;
+    target.addEventListener("resize", on);
+    if (v) v.addEventListener("scroll", on);
+    return () => { target.removeEventListener("resize", on); if (v) v.removeEventListener("scroll", on); };
+  }, []);
+  return box;
+}
+
+const tkTitle = { color: "#00000099", fontWeight: 500, fontFamily: "'Hiragino Sans', " + TALK_FONT };
+const tkBtn = {
+  padding: "6px 14px", borderRadius: 16, border: "1px solid #00000014", background: "transparent",
+  color: "#00000077", fontSize: 12, cursor: "pointer", fontFamily: "inherit",
+};
+const tkBtnMain = { ...tkBtn, border: "none", background: "#e6e6e6", color: "#2d2a3a", fontWeight: 700 };
+const tkWide = {
+  flex: 1, padding: "10px", borderRadius: 12, border: "1px solid #00000014", background: "transparent",
+  color: "#00000077", fontWeight: 600, fontSize: 13, cursor: "pointer", fontFamily: "inherit",
+};
+const tkWideMain = { ...tkWide, border: "none", background: "#e6e6e6", color: "#2d2a3a", fontWeight: 700 };
+const tkField = {
+  width: "100%", background: "#00000008", border: "1px solid #00000012", borderRadius: 10,
+  padding: "10px 12px", color: "#2d2a3a", fontSize: 14, outline: "none", boxSizing: "border-box", fontFamily: "inherit",
+};
+const tkLabel = { fontSize: 12, color: "#00000066", margin: "14px 0 8px" };
+const tkIcon = {
+  width: 40, height: 40, borderRadius: 10, border: "none", background: "transparent", color: "#2d2a3a", fontSize: 20, flexShrink: 0,
+  cursor: "pointer", fontFamily: "inherit", display: "flex", alignItems: "center", justifyContent: "center", padding: 0,
+};
+const tkChip = on => ({
+  fontSize: 12, borderRadius: 14, padding: "5px 12px", cursor: "pointer", fontFamily: "inherit", flexShrink: 0,
+  border: on ? "1px solid #00000018" : "1px solid #00000012", background: on ? "#00000008" : "#ffffff",
+  color: "#2d2a3a", fontWeight: on ? 500 : 400, whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", gap: 5,
+});
+const keepFocus = e => e.preventDefault(); // タップしてもキーボードを閉じない
+
+// ブックマークや固定と同じ、角の丸い線のアイコン
+function SoftCheck({ size = 12, color = "#00000077" }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }} aria-hidden="true">
+      <path d="M5 13c1.8 1.4 3 2.8 4 4.5L19 6.5" />
+    </svg>
+  );
+}
+function CheckMark({ on }) {
+  return (
+    <span style={{
+      width: 20, height: 20, borderRadius: "50%", flexShrink: 0, display: "inline-flex", alignItems: "center", justifyContent: "center",
+      border: "1px solid #00000018", background: on ? "#00000008" : "#ffffff",
+    }}>{on && <SoftCheck />}</span>
+  );
+}
+function BookmarkMark() {
+  return (
+    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#00000055" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }} aria-label="ブックマーク">
+      <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+    </svg>
+  );
+}
+
+// 重ねた画面の上で指を動かしても、後ろのページや表示範囲が動かないようにする（iOSの揺れ対策）
+function useTouchLock(ref) {
+  useEffect(() => {
+    const root = ref.current;
+    if (!root) return;
+    let x = 0, y = 0;
+    const start = e => { x = e.touches[0].clientX; y = e.touches[0].clientY; };
+    const move = e => {
+      if (e.touches.length > 1) return; // ピンチ操作は妨げない
+      const dx = e.touches[0].clientX - x, dy = e.touches[0].clientY - y;
+      const sideways = Math.abs(dx) > Math.abs(dy);
+      for (let el = e.target; el && el !== root.parentElement; el = el.parentElement) {
+        const cs = getComputedStyle(el);
+        if (sideways) {
+          if (el.scrollWidth > el.clientWidth + 1 && /auto|scroll/.test(cs.overflowX)) return;
+        } else if (el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(cs.overflowY)) {
+          // 端まで来ているときに、さらに引っぱる動きだけ止める
+          if (dy > 0 ? el.scrollTop > 0 : el.scrollTop + el.clientHeight < el.scrollHeight - 1) return;
+        }
+      }
+      if (e.cancelable) e.preventDefault();
+    };
+    root.addEventListener("touchstart", start, { passive: true });
+    root.addEventListener("touchmove", move, { passive: false });
+    return () => { root.removeEventListener("touchstart", start); root.removeEventListener("touchmove", move); };
+  }, []);
+}
+
+function TalkSheet({ title, onClose, children }) {
+  const box = useViewportBox();
+  const ref = useRef(null);
+  useTouchLock(ref);
+  return (
+    <div ref={ref} onClick={onClose} style={{
+      position: "fixed", left: 0, right: 0, top: box.top, height: box.height, background: "#00000066", zIndex: 900,
+      display: "flex", alignItems: "flex-end", justifyContent: "center",
+    }}>
+      <div role="dialog" aria-label={title} onClick={e => e.stopPropagation()} style={{
+        background: "#fbfaf8", borderRadius: "18px 18px 0 0", width: "100%", maxWidth: 480, maxHeight: "92%",
+        display: "flex", flexDirection: "column", overflow: "hidden",
+      }}>
+        <div style={{ display: "flex", alignItems: "center", padding: "8px 8px 2px 16px", flexShrink: 0 }}>
+          <div style={{ flex: 1, minWidth: 0, ...tkTitle, fontSize: 14, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{title}</div>
+          <button onClick={onClose} aria-label="閉じる" style={{ ...tkIcon, fontSize: 16, color: "#00000044" }}>×</button>
+        </div>
+        <div data-scroll="" style={{
+          overflowY: "auto", overflowX: "hidden", overscrollBehavior: "contain", WebkitOverflowScrolling: "touch",
+          padding: `4px 16px calc(18px + ${box.kb ? "0px" : "env(safe-area-inset-bottom)"})`,
+        }}>{children}</div>
+      </div>
+    </div>
+  );
+}
+
+function TalkConfirmDelete({ onDelete, onClose }) {
+  return (
+    <div onClick={onClose} style={{
+      position: "fixed", inset: 0, background: "#00000066", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 24,
+    }}>
+      <div role="alertdialog" aria-label="削除の確認" onClick={e => e.stopPropagation()} style={{ background: "#fbfaf8", borderRadius: 18, padding: "22px 18px 18px", width: "100%", maxWidth: 280, textAlign: "center" }}>
+        <div style={{ fontSize: 14, fontWeight: 700, color: "#2d2a3a", marginBottom: 6 }}>削除しますか？</div>
+        <div style={{ fontSize: 12, color: "#00000066", marginBottom: 18 }}>ごみ箱に移動します</div>
+        <div style={{ display: "flex", justifyContent: "center", gap: 8 }}>
+          <button onClick={onDelete} style={tkBtnMain}>削除</button>
+          <button onClick={onClose} style={tkBtn}>キャンセル</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TalkRoomIcon({ room, byId }) {
+  const list = room.memberIds.map(id => byId[id]).filter(Boolean).slice(0, 4);
+  if (list.length <= 1) return list[0] ? <Avatar alter={list[0]} size={44} /> : <div style={{ width: 44, height: 44, borderRadius: "50%", background: "#0000000a", flexShrink: 0 }} />;
+  return (
+    <div style={{ width: 44, height: 44, display: "flex", flexWrap: "wrap", gap: 2, alignContent: "center", justifyContent: "center", flexShrink: 0 }}>
+      {list.map(a => <Avatar key={a.id} alter={a} size={21} />)}
+    </div>
+  );
+}
+
+// ---- 吹き出し ----
+const TalkBubble = React.memo(function TalkBubble({ m, who, quoteWho, quoteText, room, right, first, flash, picked, onTap, onQuoteTap }) {
+  const st = room.style;
+  const { bg, border, fg } = talkBubble(room, m.alterId, who);
+  // 画像は枠で囲まない。本文があれば本文の上、引用だけなら引用の下に置く
+  const image = m.image && (
+    <img key="image" src={m.image} alt="" onClick={e => onTap && onTap(m.id, e.currentTarget.getBoundingClientRect())} style={{
+      display: "block", width: m.imgW || "auto", maxWidth: "100%", height: "auto", cursor: onTap ? "pointer" : "default",
+      aspectRatio: m.imgW ? `${m.imgW} / ${m.imgH}` : "auto", borderRadius: 12,
+    }} />
+  );
+  const bubble = (
+              <div onClick={e => onTap && onTap(m.id, e.currentTarget.getBoundingClientRect())} style={{
+                background: bg, border: `1px solid ${border}`, color: fg, borderRadius: 12, maxWidth: "100%", cursor: onTap ? "pointer" : "default",
+                padding: "8px 12px", fontSize: 14, lineHeight: 1.7, whiteSpace: "pre-wrap", wordBreak: "break-word", overflowWrap: "anywhere",
+              }}>
+                {m.quote && (
+                  <div onClick={e => { if (onQuoteTap) { e.stopPropagation(); onQuoteTap(m.quote.id); } }} style={{
+                    borderLeft: `2px solid ${quoteWho.color}88`, paddingLeft: 8, marginBottom: m.text ? 6 : 0, fontSize: 12, lineHeight: 1.5, opacity: 0.8,
+                  }}>
+                    <div style={{ fontWeight: 700 }}>{quoteWho.name}</div>
+                    <div style={{ display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>{quoteText}</div>
+                  </div>
+                )}
+                {m.text}
+              </div>
+  );
+  return (
+    <div id={"tm-" + m.id} style={{
+      display: "flex", flexDirection: right ? "row-reverse" : "row", gap: 10, padding: `${first ? 12 : 5}px 16px 0`,
+      background: picked || flash ? "#0000000d" : "transparent", transition: "background .5s",
+    }}>
+      {!st.hideIcon && <div style={{ width: 36, flexShrink: 0 }}>{first && <Avatar alter={who} size={36} />}</div>}
+      <div style={{ minWidth: 0, maxWidth: "80%", display: "flex", flexDirection: "column", alignItems: right ? "flex-end" : "flex-start" }}>
+        {first && !st.hideName && <div style={{ fontSize: 12, fontWeight: 700, color: who.color, marginBottom: 4 }}>{who.name}</div>}
+        {m.text && image && <div style={{ marginBottom: 5, maxWidth: "100%" }}>{image}</div>}
+        {!m.text && image && m.quote && <div style={{ marginBottom: 5, maxWidth: "100%" }}>{bubble}</div>}
+        {/* 時刻は最後の要素のすぐ横に置く */}
+        <div style={{ display: "flex", flexDirection: right ? "row-reverse" : "row", alignItems: "flex-end", gap: 6, maxWidth: "100%" }}>
+          <div style={{ minWidth: 0 }}>{m.text || !image ? bubble : image}</div>
+          {(!st.hideTime || m.bookmarked) && (
+            <span style={{ display: "flex", flexDirection: "column", alignItems: right ? "flex-end" : "flex-start", gap: 2, fontSize: 10, color: "#00000055", flexShrink: 0 }}>
+              {m.bookmarked && <BookmarkMark />}
+              {!st.hideTime && formatTime(m.ts)}
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+function TalkDate({ ts }) {
+  const line = <div style={{ flex: 1, height: 1, background: "#00000012" }} />;
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "16px 16px 2px" }}>
+      {line}<span style={{ fontSize: 11, color: "#00000055", whiteSpace: "nowrap" }}>{formatDateLabel(dateKey(ts))}（{WEEKDAYS_JA[new Date(ts).getDay()]}）</span>{line}
+    </div>
+  );
+}
+
+// 話者の横並び。1タップで切り替え
+function SpeakerStrip({ list, activeId, onPick, extra }) {
+  const ref = useRef(null);
+  useEffect(() => { // 人数が多いとき、選択中の話者が見える位置まで寄せておく
+    const box = ref.current, on = box && box.querySelector('[aria-pressed="true"]');
+    if (on) box.scrollLeft += on.getBoundingClientRect().left - box.getBoundingClientRect().left - (box.clientWidth - on.offsetWidth) / 2;
+  }, []);
+  return (
+    <div ref={ref} className="strip" style={{ display: "flex", gap: 10, overflowX: "auto", padding: "8px 16px", overscrollBehavior: "contain" }}>
+      {list.map(a => {
+        const on = a.id === activeId;
+        return (
+          <button key={a.id} onMouseDown={keepFocus} onClick={() => onPick(a.id)} aria-pressed={on} aria-label={a.name} style={{
+            display: "flex", flexDirection: "column", alignItems: "center", gap: 4, border: "none", cursor: "pointer", padding: "4px 8px",
+            borderRadius: 10, flexShrink: 0, fontFamily: "inherit", outline: on ? `2px solid ${a.color}` : "none", background: on ? `${a.color}18` : "transparent",
+          }}>
+            <Avatar alter={a} size={36} />
+            <span style={{ fontSize: 10, color: on ? a.color : "#00000099", whiteSpace: "nowrap" }}>{a.name}</span>
+          </button>
+        );
+      })}
+      {extra}
+    </div>
+  );
+}
+
+function readDrafts() { try { return JSON.parse(localStorage.getItem(TALK_DRAFTS_KEY) || "{}") || {}; } catch { return {}; } }
+
+function TalkComposer({ room, speakers, speaker, onSpeaker, onSend, onMembers, note, onNoteClose, kb, focusKey }) {
+  const [text, setText] = useState(() => readDrafts()[room.id] || "");
+  const [img, setImg] = useState(null); // { src, w, h }
+  const ta = useRef(null);
+  React.useLayoutEffect(() => {
+    const el = ta.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = Math.min(el.scrollHeight + 2, 132) + "px";
+  }, [text]);
+  useEffect(() => {
+    try {
+      const d = readDrafts();
+      if (text) d[room.id] = text; else delete d[room.id];
+      localStorage.setItem(TALK_DRAFTS_KEY, JSON.stringify(d));
+    } catch {}
+  }, [text]);
+  useEffect(() => { if (focusKey && ta.current) ta.current.focus(); }, [focusKey]);
+
+  const can = !!speaker && (!!text.trim() || !!img);
+  function send() {
+    if (!can) return;
+    onSend({ text: text.trim(), image: img ? img.src : null, imgW: img ? img.w : null, imgH: img ? img.h : null });
+    setText("");
+    setImg(null);
+  }
+  const bottom = { paddingBottom: kb ? 8 : "calc(8px + env(safe-area-inset-bottom))" };
+  if (!speaker) {
+    return (
+      <div style={{ background: "#fbfaf8", borderTop: "1px solid #00000010", padding: 12, textAlign: "center", ...bottom }}>
+        <button onClick={onMembers} style={{ ...tkWideMain, flex: "none", padding: "10px 24px" }}>参加者を選ぶ</button>
+      </div>
+    );
+  }
+  return (
+    <div style={{ background: "#fbfaf8", borderTop: "1px solid #00000010", flexShrink: 0, ...bottom }}>
+      {note && (
+        <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 8px 0 16px", fontSize: 12, color: "#00000077" }}>
+          <div style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{note}</div>
+          <button onMouseDown={keepFocus} onClick={onNoteClose} aria-label="取り消す" style={{ ...tkIcon, height: 30, fontSize: 15, color: "#00000044" }}>×</button>
+        </div>
+      )}
+      <SpeakerStrip list={speakers} activeId={speaker.id} onPick={onSpeaker} extra={
+        <button onClick={onMembers} aria-label="参加者を変更" style={{ ...tkIcon, height: "auto", fontSize: 18, color: "#00000044" }}>＋</button>
+      } />
+      {img && (
+        <div style={{ padding: "4px 16px", display: "flex", alignItems: "center", gap: 8 }}>
+          <img src={img.src} alt="" style={{ height: 64, borderRadius: 8 }} />
+          <button onMouseDown={keepFocus} onClick={() => setImg(null)} style={tkBtn}>画像を外す</button>
+        </div>
+      )}
+      <div style={{ display: "flex", alignItems: "flex-end", gap: 8, padding: "2px 16px 0" }}>
+        <label style={{ height: 38, display: "flex", alignItems: "center", cursor: "pointer", flexShrink: 0 }}>
+          <span style={{ padding: "4px 10px", borderRadius: 14, border: "1px solid #00000018", fontSize: 12, color: "#00000077" }}>画像</span>
+          <input type="file" accept="image/*" style={{ display: "none" }}
+            onChange={e => { readTalkImage(e.target.files[0], 1000, 0.7, (src, w, h) => setImg({ src, w, h })); e.target.value = ""; }} />
+        </label>
+        <textarea ref={ta} rows={1} value={text} onChange={e => setText(e.target.value)}
+          onKeyDown={e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) send(); }}
+          placeholder={`${speaker.name} の発言`} style={{
+            flex: 1, minWidth: 0, fontSize: 14, lineHeight: 1.6, padding: "7px 12px", borderRadius: 16, resize: "none", outline: "none", display: "block",
+            border: `1px solid ${speaker.color}33`, background: `${speaker.color}0f`, color: "#2d2a3a", fontFamily: "inherit", boxSizing: "border-box", overflowY: "auto",
+          }} />
+        <button onMouseDown={keepFocus} onClick={send} disabled={!can} style={{
+          margin: "3px 0", padding: "7px 18px", borderRadius: 20, border: "none", flexShrink: 0, fontFamily: "inherit", fontSize: 13, fontWeight: 700,
+          background: can ? speaker.color : "#00000014", color: can ? "#2d2a3a" : "#00000055", cursor: can ? "pointer" : "default",
+        }}>送信</button>
+      </div>
+    </div>
+  );
+}
+
+function TalkEditSheet({ m, speakers, onSave, onDelete, onClose }) {
+  const origTs = tsToLocalInput(m.ts);
+  const [alterId, setAlterId] = useState(m.alterId);
+  const [text, setText] = useState(m.text || "");
+  const [img, setImg] = useState(m.image ? { src: m.image, w: m.imgW, h: m.imgH } : null);
+  const [ts, setTs] = useState(origTs);
+  const [resort, setResort] = useState(true);
+  const tsChanged = ts !== origTs;
+  const parsed = parseLocalInput(ts);
+  const can = (text.trim() || img) && !isNaN(parsed);
+  return (
+    <TalkSheet title="発言を編集" onClose={onClose}>
+      <div style={{ ...tkLabel, margin: "4px 0 2px" }}>話者</div>
+      <div style={{ margin: "0 -16px" }}><SpeakerStrip list={speakers} activeId={alterId} onPick={setAlterId} /></div>
+      <div style={tkLabel}>本文</div>
+      <AutoTextarea value={text} onChange={e => setText(e.target.value)} rows={3} aria-label="本文" style={{ ...tkField, lineHeight: 1.6 }} />
+      {img && <img src={img.src} alt="" style={{ maxWidth: "60%", maxHeight: 180, borderRadius: 10, display: "block", marginTop: 10 }} />}
+      <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+        <label style={tkBtn}>{img ? "画像を変更" : "画像を追加"}
+          <input type="file" accept="image/*" style={{ display: "none" }}
+            onChange={e => { readTalkImage(e.target.files[0], 1000, 0.7, (src, w, h) => setImg({ src, w, h })); e.target.value = ""; }} />
+        </label>
+        {img && <button onClick={() => setImg(null)} style={tkBtn}>画像を外す</button>}
+      </div>
+      <div style={tkLabel}>日時</div>
+      <input type="datetime-local" aria-label="日時" value={ts} onChange={e => setTs(e.target.value)} style={{ ...tkField, display: "block", minWidth: 0, maxWidth: "100%", WebkitAppearance: "none", appearance: "none" }} />
+      {tsChanged && (
+        <button onClick={() => setResort(v => !v)} aria-pressed={resort} style={{
+          display: "flex", alignItems: "center", gap: 8, border: "none", background: "transparent", padding: "10px 0 0", fontSize: 12, color: "#2d2a3a", cursor: "pointer", fontFamily: "inherit",
+        }}><CheckMark on={resort} />新しい日時の位置へ移動する</button>
+      )}
+      <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 20 }}>
+        <button onClick={onDelete} style={tkBtn}>削除</button>
+        <button disabled={!can} onClick={() => onSave({
+          alterId, text: text.trim(), image: img ? img.src : null, imgW: img ? img.w : null, imgH: img ? img.h : null,
+          ts: tsChanged ? parsed : m.ts,
+        }, tsChanged && resort)} style={{ ...tkBtnMain, opacity: can ? 1 : 0.4 }}>保存</button>
+        <button onClick={onClose} style={tkBtn}>キャンセル</button>
+      </div>
+    </TalkSheet>
+  );
+}
+
+// ---- ルームの作成・設定 ----
+function TalkRoomSheet({ room, isNew, alters, onSave, onDelete, onClose }) {
+  const [f, setF] = useState(room);
+  const [tab, setTab] = useState("members");
+  const [confirming, setConfirming] = useState(false);
+  const st = f.style;
+  const setStyle = patch => setF(p => ({ ...p, style: { ...p.style, ...patch } }));
+  const toggle = (key, id) => setF(p => ({ ...p, [key]: p[key].includes(id) ? p[key].filter(x => x !== id) : [...p[key], id] }));
+  const members = alters.filter(a => f.memberIds.includes(a.id));
+  return (
+    <TalkSheet title={isNew ? "新しいトーク" : "トークの設定"} onClose={onClose}>
+      <div style={{ display: "flex", gap: 6 }}>
+        <button onClick={() => setTab("members")} style={tkChip(tab === "members")}>名前と参加者</button>
+        <button onClick={() => setTab("look")} style={tkChip(tab === "look")}>見た目</button>
+      </div>
+
+      {tab === "members" && (
+        <React.Fragment>
+          <div style={tkLabel}>トーク名（空欄なら参加者名）</div>
+          <input value={f.name} onChange={e => setF(p => ({ ...p, name: e.target.value }))} aria-label="トーク名" placeholder={members.map(a => a.name).join("、")} style={tkField} />
+          <div style={tkLabel}>参加者（{members.length}人）と表示する側</div>
+          {alters.map(a => {
+            const on = f.memberIds.includes(a.id), r = f.rightIds.includes(a.id);
+            return (
+              <div key={a.id} style={{ display: "flex", alignItems: "center", gap: 6, borderBottom: "1px solid #00000006", minHeight: 50 }}>
+                <button onClick={() => toggle("memberIds", a.id)} aria-pressed={on} style={{
+                  flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 10, border: "none", background: "transparent", padding: "8px 0",
+                  cursor: "pointer", fontFamily: "inherit", textAlign: "left",
+                }}>
+                  <CheckMark on={on} />
+                  <Avatar alter={a} size={32} />
+                  <span style={{ fontSize: 14, color: "#2d2a3a", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{a.name}</span>
+                </button>
+                {on && <button onClick={() => r && toggle("rightIds", a.id)} aria-label={`${a.name}を左に表示`} aria-pressed={!r} style={tkChip(!r)}>左</button>}
+                {on && <button onClick={() => !r && toggle("rightIds", a.id)} aria-label={`${a.name}を右に表示`} aria-pressed={r} style={tkChip(r)}>右</button>}
+              </div>
+            );
+          })}
+        </React.Fragment>
+      )}
+
+      {tab === "look" && (
+        <React.Fragment>
+          <div style={{ background: TALK_BG, borderRadius: 12, border: "1px solid #00000010", paddingBottom: 12, margin: "12px 0 0", position: "sticky", top: 0, zIndex: 2 }}>
+            {members.length === 0 && <div style={{ padding: "20px 12px 8px", textAlign: "center", fontSize: 12, color: "#00000066" }}>参加者を選ぶと見本が出ます</div>}
+            {members.slice(0, 2).map((a, i) => (
+              <TalkBubble key={a.id} m={{ id: "sample" + i, alterId: a.id, text: i ? "こちらは返事の見本です" : "吹き出しの見本です", ts: Date.now() }} who={a} room={f} right={f.rightIds.includes(a.id)} first />
+            ))}
+          </div>
+          <div style={tkLabel}>吹き出しの色</div>
+          {members.map(a => (
+            <div key={a.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "6px 0", borderBottom: "1px solid #00000006" }}>
+              <Avatar alter={a} size={24} />
+              <span style={{ flex: 1, minWidth: 0, fontSize: 14, color: "#2d2a3a", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{a.name}</span>
+              {st.colors[a.id] && <button onClick={() => { const c = { ...st.colors }; delete c[a.id]; setStyle({ colors: c }); }} style={tkBtn}>既定に戻す</button>}
+              <span style={{ position: "relative", display: "inline-flex" }}>
+                <span style={{ width: 26, height: 26, borderRadius: "50%", background: talkBubble(f, a.id, a).bg, border: "1px solid #00000018" }} />
+                <input type="color" aria-label={`${a.name}の吹き出しの色`} value={talkBubble(f, a.id, a).bg}
+                  onChange={e => { const v = e.target.value; setF(p => ({ ...p, style: { ...p.style, colors: { ...p.style.colors, [a.id]: v } } })); }}
+                  style={{ position: "absolute", inset: -6, width: 38, height: 38, opacity: 0, cursor: "pointer", border: "none", padding: 0 }} />
+              </span>
+            </div>
+          ))}
+          <div style={tkLabel}>表示するもの</div>
+          <div style={{ display: "flex", gap: 6 }}>
+            {[["hideName", "名前"], ["hideIcon", "アイコン"], ["hideTime", "時刻"]].map(([k, l]) => (
+              <button key={k} aria-pressed={!st[k]} onClick={() => setStyle({ [k]: !st[k] })} style={tkChip(!st[k])}>{!st[k] && <SoftCheck size={11} />}{l}</button>
+            ))}
+          </div>
+        </React.Fragment>
+      )}
+
+      <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 22 }}>
+        {!isNew && <button onClick={() => setConfirming(true)} style={tkBtn}>削除</button>}
+        <button disabled={!members.length} onClick={() => onSave({ ...f, name: f.name.trim(), rightIds: f.rightIds.filter(id => f.memberIds.includes(id)) })}
+          style={{ ...tkBtnMain, opacity: members.length ? 1 : 0.4 }}>{isNew ? "作成" : "保存"}</button>
+        <button onClick={onClose} style={tkBtn}>キャンセル</button>
+      </div>
+      {confirming && <TalkConfirmDelete onDelete={onDelete} onClose={() => setConfirming(false)} />}
+    </TalkSheet>
+  );
+}
+
+// ---- 書き出し ----
+const NO_LINE_START = /^[、。，．,.」』）)】〕］\]｝}〉》・：；:;！？!?ー〜～…‥々ぁぃぅぇぉっゃゅょァィゥェォッャュョ]$/;
+function graphemes(s) {
+  if (window.Intl && Intl.Segmenter) return Array.from(new Intl.Segmenter("ja", { granularity: "grapheme" }).segment(s), x => x.segment);
+  return Array.from(s);
+}
+function wrapCanvasText(ctx, text, maxW) {
+  const out = [];
+  (text || "").split("\n").forEach(par => {
+    const tokens = [];
+    (par.match(/[A-Za-z0-9'’_\-./%@#&+=~]+|[^A-Za-z0-9'’_\-./%@#&+=~]+/g) || []).forEach(p => {
+      if (/^[A-Za-z0-9'’_\-./%@#&+=~]/.test(p) && ctx.measureText(p).width <= maxW) tokens.push(p);
+      else tokens.push(...graphemes(p));
+    });
+    let line = [];
+    tokens.forEach(tk => {
+      if (line.length && ctx.measureText(line.join("") + tk).width > maxW) {
+        const carry = NO_LINE_START.test(tk) && line.length > 1 ? [line.pop()] : [];
+        out.push(line.join(""));
+        line = [...carry, tk];
+      } else line.push(tk);
+    });
+    out.push(line.join(""));
+  });
+  return out;
+}
+function loadImg(src) {
+  return new Promise(res => { const i = new Image(); i.onload = () => res(i); i.onerror = () => res(null); i.src = src; });
+}
+function roundRect(ctx, x, y, w, h, r) {
+  const [a, b, c, d] = Array.isArray(r) ? r : [r, r, r, r];
+  ctx.beginPath();
+  ctx.moveTo(x + a, y);
+  ctx.arcTo(x + w, y, x + w, y + h, b);
+  ctx.arcTo(x + w, y + h, x, y + h, c);
+  ctx.arcTo(x, y + h, x, y, d);
+  ctx.arcTo(x, y, x + w, y, a);
+  ctx.closePath();
+}
+
+const TALK_IMAGE_H = 1400; // 書き出し画像1枚の高さの目安。超えたら次の画像に分ける
+async function renderTalkImages({ room, title, list, byId, liveById }) {
+  const W = 390, PAD = 16, AV = 36, st = room.style, size = 14, lh = 24;
+  const family = TALK_FONT, ui = TALK_FONT;
+  const qs = 12, qlh = 18;
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d");
+  const srcs = new Set();
+  list.forEach(m => { if (m.image) srcs.add(m.image); const w = talkWho(byId, m.alterId); if (w.image && !st.hideIcon) srcs.add(w.image); });
+  const imgs = {};
+  for (const s of srcs) imgs[s] = await loadImg(s);
+
+  const side = st.hideIcon ? 0 : AV + 10;
+  const maxInner = Math.floor((W - PAD * 2 - side) * 0.84) - 26;
+  // 1. 配置を計算
+  const blocks = [];
+  if (title) blocks.push({ kind: "title", h: 46, text: title });
+  let prev = null;
+  list.forEach(m => {
+    const who = talkWho(byId, m.alterId);
+    if (!prev || dateKey(prev.ts) !== dateKey(m.ts)) { blocks.push({ kind: "date", h: 38, ts: m.ts }); prev = null; }
+    const first = !prev || prev.alterId !== m.alterId;
+    ctx.font = `${size}px ${family}`;
+    const lines = m.text ? wrapCanvasText(ctx, m.text, maxInner) : [];
+    let w = Math.max(0, ...lines.map(l => ctx.measureText(l).width));
+    let q = null, im = null, h = 0;
+    if (m.quote) {
+      const live = liveById[m.quote.id] || m.quote;
+      const qw = talkWho(byId, live.alterId);
+      ctx.font = `${qs}px ${family}`;
+      let ql = wrapCanvasText(ctx, live.text || "画像", maxInner - 11);
+      if (ql.length > 2) ql = [ql[0], ql[1].slice(0, -1) + "…"];
+      ctx.font = `700 ${qs}px ${family}`;
+      w = Math.max(w, ctx.measureText(qw.name).width + 10);
+      ctx.font = `${qs}px ${family}`;
+      w = Math.max(w, ...ql.map(l => ctx.measureText(l).width + 11));
+      q = { who: qw, lines: ql, h: qlh * (ql.length + 1) };
+      h += q.h + (lines.length ? 6 : 0);
+    }
+    if (m.image && imgs[m.image]) {
+      const el = imgs[m.image], s = Math.min(1, (maxInner + 26) / el.width);
+      im = { el, w: el.width * s, h: el.height * s };
+    }
+    h += lines.length * lh;
+    const px = 13, py = 9, hasBubble = !!(lines.length || q);
+    const nameH = first && !st.hideName ? 18 : 0;
+    const bh = hasBubble ? h + py * 2 : 0;
+    const bodyH = bh + (im ? im.h + (bh ? 5 : 0) : 0);
+    const top = first ? 12 : 5;
+    blocks.push({ kind: "msg", m, who, first, lines, q, im, px, py, bw: Math.ceil(w) + px * 2, bh, bodyH, nameH, top, h: top + Math.max(nameH + bodyH, first && !st.hideIcon ? AV : 0) });
+    prev = m;
+  });
+  // 2. ページに分ける
+  const pages = [];
+  let cur = [], curH = 0;
+  blocks.forEach((b, i) => {
+    // 日付だけがページの最後に残らないように、次の発言と一緒に送る
+    const need = b.h + (b.kind === "date" && blocks[i + 1] ? blocks[i + 1].h : 0);
+    if (cur.length && curH + need > TALK_IMAGE_H - 24) { pages.push({ blocks: cur, h: curH }); cur = []; curH = 0; }
+    cur.push(b); curH += b.h;
+  });
+  if (cur.length) pages.push({ blocks: cur, h: curH });
+  if (pages.length > 40) return { tooMany: pages.length };
+
+  // 3. 描画
+  const photo = list.some(m => m.image);
+  const type = photo ? "image/jpeg" : "image/png";
+  const out = [];
+  for (const p of pages) {
+    const H = Math.ceil(p.h + 24);
+    const scale = Math.min(2, Math.sqrt(16000000 / (W * H))); // iOSのcanvas上限
+    canvas.width = Math.floor(W * scale); canvas.height = Math.floor(H * scale);
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = TALK_BG;
+    ctx.fillRect(0, 0, W, H);
+    let y = 6;
+    p.blocks.forEach((b, bi) => {
+      if (b.kind === "title") {
+        ctx.fillStyle = "#00000010"; ctx.fillRect(0, 44, W, 1);
+        ctx.font = `500 16px ${tkTitle.fontFamily}`; ctx.textAlign = "center"; ctx.fillStyle = tkTitle.color;
+        ctx.fillText(b.text, W / 2, 22, W - 24);
+      } else if (b.kind === "date") {
+        const label = `${formatDateLabel(dateKey(b.ts))}（${WEEKDAYS_JA[new Date(b.ts).getDay()]}）`;
+        ctx.font = `11px ${ui}`; ctx.textAlign = "center"; ctx.fillStyle = "#00000055";
+        ctx.fillText(label, W / 2, y + 24);
+        const half = ctx.measureText(label).width / 2 + 10;
+        ctx.fillStyle = "#00000012";
+        ctx.fillRect(PAD, y + 24, W / 2 - half - PAD, 1); ctx.fillRect(W / 2 + half, y + 24, W / 2 - half - PAD, 1);
+      } else {
+        const { m, who } = b, right = room.rightIds.includes(m.alterId);
+        const showHead = b.first || bi === 0; // ページ先頭ではアイコンを出し直す
+        let ty = y + b.top;
+        if (showHead && !st.hideIcon) {
+          const cx = right ? W - PAD - AV / 2 : PAD + AV / 2, cy = ty + AV / 2, el = who.image && imgs[who.image];
+          ctx.save();
+          ctx.beginPath(); ctx.arc(cx, cy, AV / 2, 0, Math.PI * 2); ctx.closePath();
+          if (el) {
+            ctx.clip();
+            const s = Math.max(AV / el.width, AV / el.height);
+            ctx.drawImage(el, cx - el.width * s / 2, cy - el.height * s / 2, el.width * s, el.height * s);
+          } else {
+            ctx.fillStyle = tint(who.color, 0.2); ctx.fill();
+            ctx.beginPath(); ctx.arc(cx, cy, AV / 2 - 1, 0, Math.PI * 2);
+            ctx.strokeStyle = tint(who.color, 0.62); ctx.lineWidth = 2; ctx.stroke();
+            ctx.font = `700 ${AV * 0.45}px ${ui}`; ctx.textAlign = "center"; ctx.fillStyle = who.color;
+            ctx.fillText(who.emoji || "", cx, cy + 1, AV - 6);
+          }
+          ctx.restore();
+        }
+        const edge = PAD + side;
+        if (b.nameH) {
+          ctx.font = `700 12px ${ui}`; ctx.textAlign = right ? "right" : "left"; ctx.fillStyle = who.color;
+          ctx.fillText(who.name, right ? W - edge : edge, ty + 7);
+        }
+        ty += b.nameH;
+        const at = w => right ? W - edge - w : edge;
+        const imageFirst = b.im && b.lines.length > 0;
+        const by = ty + (imageFirst ? b.im.h + 5 : 0);
+        if (b.im) {
+          const iyy = imageFirst || !b.bh ? ty : ty + b.bh + 5;
+          ctx.save(); roundRect(ctx, at(b.im.w), iyy, b.im.w, b.im.h, 12); ctx.clip();
+          ctx.drawImage(b.im.el, at(b.im.w), iyy, b.im.w, b.im.h); ctx.restore();
+        }
+        const { bg, border, fg } = talkBubble(room, m.alterId, who);
+        const bx = at(b.bw);
+        if (b.bh) {
+          roundRect(ctx, bx + 0.5, by + 0.5, b.bw - 1, b.bh - 1, 12);
+          ctx.fillStyle = bg; ctx.fill();
+          ctx.strokeStyle = border; ctx.lineWidth = 1; ctx.stroke();
+        }
+        if (!st.hideTime) { // 画面と同じく、最後の要素の横・下端にそろえる
+          const bodyW = b.im && !b.lines.length ? b.im.w : b.bw;
+          ctx.font = `10px ${ui}`; ctx.textAlign = right ? "right" : "left"; ctx.fillStyle = "#00000055";
+          ctx.fillText(formatTime(m.ts), right ? at(bodyW) - 6 : edge + bodyW + 6, ty + b.bodyH - 7);
+        }
+        let iy = by + b.py;
+        const ix = bx + b.px;
+        ctx.textAlign = "left";
+        if (b.q) {
+          ctx.fillStyle = b.q.who.color; ctx.fillRect(ix, iy, 2, b.q.h);
+          ctx.globalAlpha = 0.8; ctx.fillStyle = fg;
+          ctx.font = `700 ${qs}px ${family}`; ctx.fillText(b.q.who.name, ix + 10, iy + qlh / 2);
+          ctx.font = `${qs}px ${family}`;
+          b.q.lines.forEach((l, i) => ctx.fillText(l, ix + 10, iy + qlh * (i + 1.5)));
+          ctx.globalAlpha = 1;
+          iy += b.q.h + 6;
+        }
+        ctx.fillStyle = fg; ctx.font = `${size}px ${family}`;
+        b.lines.forEach((l, i) => ctx.fillText(l, ix, iy + lh * (i + 0.5)));
+      }
+      y += b.h;
+    });
+    const blob = await new Promise(r => canvas.toBlob(r, type, 0.92));
+    if (!blob) throw new Error("render");
+    out.push(blob);
+  }
+  canvas.width = canvas.height = 0;
+  return { blobs: out, ext: photo ? "jpg" : "png", type };
+}
+
+function talkToText({ list, byId, format, withTime, title }) {
+  const out = title ? [title, ""] : [];
+  let day = null;
+  list.forEach(m => {
+    const k = dateKey(m.ts);
+    if (withTime && k !== day) { if (day) out.push(""); out.push(`【${formatDateLabel(k)}】`); }
+    day = k;
+    const name = talkWho(byId, m.alterId).name;
+    const body = [m.image ? "［画像］" : "", m.text].filter(Boolean).join("\n");
+    out.push((withTime ? formatTime(m.ts) + " " : "") + (format === "script" ? `${name}「${body}」` : `${name}：${body}`));
+  });
+  return out.join("\n");
+}
+
+function TalkExportSheet({ room, title, msgs, range, byId, onPickRange, onClearRange, onClose }) {
+  const [kind, setKind] = useState("image");
+  const [withTitle, setWithTitle] = useState(true);
+  const [format, setFormat] = useState("script");
+  const [withTime, setWithTime] = useState(false);
+  const [result, setResult] = useState(null); // { urls, files } | { error }
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const list = range ? msgs.slice(range[0], range[1] + 1) : msgs;
+  const urls = useRef([]);
+  const drop = () => { urls.current.forEach(u => URL.revokeObjectURL(u)); urls.current = []; };
+  useEffect(() => { drop(); setResult(null); }, [withTitle, kind]);
+  useEffect(() => drop, []);
+  const d = new Date(), pad = n => String(n).padStart(2, "0");
+  const base = `talk-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
+  const text = kind === "text" ? talkToText({ list, byId, format, withTime, title: withTitle ? title : "" }) : "";
+
+  async function make() {
+    setBusy(true); setResult(null); drop();
+    try {
+      const liveById = {};
+      msgs.forEach(m => { liveById[m.id] = m; });
+      const r = await renderTalkImages({ room, title: withTitle ? title : "", list, byId, liveById });
+      if (r.tooMany) setResult({ error: `${r.tooMany}枚になります。40枚以内になるように範囲を選んでください。` });
+      else {
+        const files = r.blobs.map((b, i) => new File([b], `${base}-${pad(i + 1)}.${r.ext}`, { type: r.type }));
+        urls.current = r.blobs.map(b => URL.createObjectURL(b));
+        setResult({ files, urls: urls.current });
+      }
+    } catch { setResult({ error: "画像を作れませんでした。範囲を短くしてもう一度お試しください。" }); }
+    setBusy(false);
+  }
+  async function copy() {
+    try { await navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1800); }
+    catch { alert("コピーできませんでした。下の文章を長押しして選択してください。"); }
+  }
+  return (
+    <TalkSheet title="書き出し" onClose={onClose}>
+      <div style={{ display: "flex", gap: 6 }}>
+        <button onClick={() => setKind("image")} style={tkChip(kind === "image")}>画像</button>
+        <button onClick={() => setKind("text")} style={tkChip(kind === "text")}>テキスト</button>
+      </div>
+      <div style={tkLabel}>範囲（{list.length}件）</div>
+      <div style={{ display: "flex", gap: 6 }}>
+        <button onClick={onClearRange} style={tkChip(!range)}>すべて</button>
+        <button onClick={onPickRange} style={tkChip(!!range)}>{range ? "選んだ範囲（選び直す）" : "範囲を選ぶ"}</button>
+      </div>
+      {kind === "text" && (
+        <React.Fragment>
+          <div style={tkLabel}>形式</div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <button onClick={() => setFormat("script")} style={tkChip(format === "script")}>名前「本文」</button>
+            <button onClick={() => setFormat("colon")} style={tkChip(format === "colon")}>名前：本文</button>
+          </div>
+        </React.Fragment>
+      )}
+      <div style={tkLabel}>入れるもの</div>
+      <div style={{ display: "flex", gap: 6 }}>
+        <button aria-pressed={withTitle} onClick={() => setWithTitle(v => !v)} style={tkChip(withTitle)}>{withTitle && <SoftCheck size={11} />}トーク名</button>
+        {kind === "text" && <button aria-pressed={withTime} onClick={() => setWithTime(v => !v)} style={tkChip(withTime)}>{withTime && <SoftCheck size={11} />}日時</button>}
+      </div>
+      {kind === "image" ? (
+        <div style={{ marginTop: 20 }}>
+          {!result || result.error ? (
+            <button onClick={make} disabled={busy || !list.length} style={{ ...tkWideMain, width: "100%" }}>{busy ? "作成中…" : "画像を作る"}</button>
+          ) : (
+            <button onClick={() => shareTalkFiles(result.files)} style={{ ...tkWideMain, width: "100%" }}>保存・共有（{result.files.length}枚）</button>
+          )}
+          {result && result.error && <div style={{ fontSize: 12, color: "#b06b6b", marginTop: 10, lineHeight: 1.6 }}>{result.error}</div>}
+          {result && result.urls && (
+            <div className="strip" style={{ display: "flex", gap: 10, overflowX: "auto", marginTop: 14, alignItems: "flex-start" }}>
+              {result.urls.map((u, i) => <img key={u} src={u} alt={`${i + 1}枚目`} style={{ width: result.urls.length > 1 ? "62%" : "100%", borderRadius: 8, border: "1px solid #00000012", flexShrink: 0 }} />)}
+            </div>
+          )}
+        </div>
+      ) : (
+        <React.Fragment>
+          <div style={{ display: "flex", gap: 8, marginTop: 20 }}>
+            <button onClick={copy} disabled={!list.length} style={tkWideMain}>{copied ? "コピーしました" : "コピー"}</button>
+            <button onClick={() => shareTalkFiles([new File([text], base + ".txt", { type: "text/plain" })])} disabled={!list.length} style={tkWide}>ファイルで保存</button>
+          </div>
+          <div style={{ marginTop: 14, padding: 12, borderRadius: 10, background: "#ffffff", border: "1px solid #00000010", fontSize: 13, lineHeight: 1.7, whiteSpace: "pre-wrap", wordBreak: "break-word", maxHeight: 220, overflowY: "auto", userSelect: "text", WebkitUserSelect: "text" }}>{text}</div>
+        </React.Fragment>
+      )}
+    </TalkSheet>
+  );
+}
+
+// 発言をタップしたときのメニュー。右上のメニューと同じ形で、発言のすぐ下（入らなければ上）に出す
+function TalkMessageMenu({ title, rect, right, box, items, onClose }) {
+  const ref = useRef(null);
+  const [top, setTop] = useState(null);
+  React.useLayoutEffect(() => {
+    const h = ref.current.offsetHeight, min = box.top + 8, max = box.top + box.height - h - 8;
+    const below = rect.bottom + 6, above = rect.top - h - 6;
+    setTop(Math.max(min, below <= max ? below : above >= min ? above : max));
+  }, [rect, box.top, box.height]);
+  return (
+    <React.Fragment>
+      <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 25 }} />
+      <div ref={ref} role="menu" aria-label="発言のメニュー" style={{
+        position: "fixed", top: top == null ? 0 : top, visibility: top == null ? "hidden" : "visible", zIndex: 30,
+        ...(right ? { right: 20 } : { left: 20 }), width: 200, maxHeight: box.height - 16, overflowY: "auto",
+        background: "#ffffff", borderRadius: 12, border: "1px solid #00000012", boxShadow: "0 8px 24px #00000022",
+      }}>
+        <div style={{ ...tkTitle, fontSize: 12, padding: "11px 16px 9px", borderBottom: "1px solid #00000008", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{title}</div>
+        {items.filter(Boolean).map(([label, fn]) => (
+          <button key={label} role="menuitem" onClick={() => { onClose(); fn(); }} style={{
+            display: "block", width: "100%", textAlign: "left", border: "none", background: "transparent", color: "#2d2a3a",
+            padding: "12px 16px", fontSize: 14, cursor: "pointer", fontFamily: "inherit",
+          }}>{label}</button>
+        ))}
+      </div>
+    </React.Fragment>
+  );
+}
+
+// ---- ルーム画面 ----
+function TalkRoom({ room, msgs, alters, byId, jump, setTalk, onBack, onSettings, onSearch }) {
+  const box = useViewportBox();
+  const rootRef = useRef(null);
+  useTouchLock(rootRef);
+  const listRef = useRef(null);
+  const atBottom = useRef(true);
+  const keepFrom = useRef(null); // 過去分を足したときに表示位置を保つ
+  const [from, setFrom] = useState(() => Math.max(0, msgs.length - TALK_PAGE));
+  const [flashId, setFlashId] = useState(null);
+  const [action, setAction] = useState(null); // { id, rect } メニューを開いている発言
+  const [editId, setEditId] = useState(null);
+  const [viewImage, setViewImage] = useState(null);
+  const [deleteId, setDeleteId] = useState(null); // 削除を確認中の発言
+  const [menu, setMenu] = useState(false);
+  const [quoteId, setQuoteId] = useState(null);
+  const [mode, setMode] = useState(null); // { type: "move", id } | { type: "pick", a }
+  const [exporting, setExporting] = useState(false);
+  const [range, setRange] = useState(null);
+  const [focusKey, setFocusKey] = useState(0);
+  const title = talkRoomName(room, byId);
+  const speakers = alters.filter(a => room.memberIds.includes(a.id));
+  const speaker = speakers.find(a => a.id === room.lastSpeakerId) || speakers[0] || null;
+  const liveById = React.useMemo(() => { const o = {}; msgs.forEach(m => { o[m.id] = m; }); return o; }, [msgs]);
+  const actionMsg = action && liveById[action.id], editMsg = liveById[editId], quoteMsg = liveById[quoteId];
+
+  useEffect(() => {
+    const old = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => { document.body.style.overflow = old; };
+  }, []);
+
+  const toBottom = () => { const el = listRef.current; if (el) el.scrollTop = el.scrollHeight; };
+  const [scrollReq, setScrollReq] = useState(null); // { id, n } 指定の発言へ / { bottom, n } 末尾へ
+  function goTo(id) {
+    const i = msgs.findIndex(m => m.id === id);
+    if (i < 0) return;
+    if (i < from) setFrom(Math.max(0, i - 20));
+    setScrollReq({ id, n: Date.now() });
+  }
+  useEffect(() => { if (jump) goTo(jump.msgId); }, [jump]);
+  React.useLayoutEffect(() => { if (!jump) toBottom(); }, []);
+  React.useLayoutEffect(() => {
+    if (!scrollReq) return;
+    if (scrollReq.bottom) { toBottom(); return; }
+    const el = document.getElementById("tm-" + scrollReq.id);
+    if (!el) return;
+    el.scrollIntoView({ block: "center" });
+    setFlashId(scrollReq.id);
+    const t = setTimeout(() => setFlashId(null), 1400);
+    return () => clearTimeout(t);
+  }, [scrollReq]);
+  React.useLayoutEffect(() => { if (atBottom.current) toBottom(); }, [box.height]);
+  React.useLayoutEffect(() => {
+    const el = listRef.current;
+    if (keepFrom.current != null && el) { el.scrollTop += el.scrollHeight - keepFrom.current; keepFrom.current = null; }
+  }, [from]);
+
+  const change = (fn, patch) => setTalk(t => ({
+    ...t,
+    msgs: { ...t.msgs, [room.id]: fn(t.msgs[room.id] || []) },
+    rooms: t.rooms.map(r => r.id === room.id ? { ...r, updatedAt: Date.now(), ...(patch || {}) } : r),
+  }));
+  const pickSpeaker = id => setTalk(t => ({ ...t, rooms: t.rooms.map(r => r.id === room.id ? { ...r, lastSpeakerId: id } : r) }));
+
+  function send(body) {
+    const m = { id: uid(), alterId: speaker.id, ts: Date.now(), ...body };
+    if (quoteMsg) m.quote = { id: quoteMsg.id, alterId: quoteMsg.alterId, text: quoteMsg.text || "" };
+    change(list => [...list, m], { lastSpeakerId: speaker.id });
+    setScrollReq({ bottom: true, n: Date.now() });
+    setQuoteId(null);
+  }
+  function saveEdit(patch, resort) {
+    change(list => {
+      const next = list.map(m => m.id === editId ? { ...m, ...patch } : m);
+      if (!resort) return next;
+      const i = next.findIndex(m => m.id === editId);
+      const [m] = next.splice(i, 1);
+      let at = next.length;
+      while (at > 0 && next[at - 1].ts > m.ts) at--;
+      next.splice(at, 0, m);
+      return next;
+    });
+    if (resort) setScrollReq({ id: editId, n: Date.now() });
+    setEditId(null);
+  }
+  function remove(id) {
+    setTalk(t => {
+      const list = t.msgs[room.id] || [], i = list.findIndex(m => m.id === id);
+      if (i < 0) return t;
+      return {
+        ...t,
+        msgs: { ...t.msgs, [room.id]: list.filter(m => m.id !== id) },
+        trash: [{ type: "msg", roomId: room.id, roomName: title, msg: list[i], prevId: i ? list[i - 1].id : null, deletedAt: Date.now() }, ...t.trash],
+      };
+    });
+    setDeleteId(null); setEditId(null);
+  }
+  function moveTo(index) { // index: 移動先のすき間（元の並びでの位置）
+    const id = mode.id;
+    change(list => {
+      const i = list.findIndex(m => m.id === id);
+      if (i < 0) return list;
+      const n = [...list], [m] = n.splice(i, 1);
+      n.splice(index > i ? index - 1 : index, 0, m);
+      return n;
+    });
+    setMode(null);
+    setScrollReq({ id, n: Date.now() });
+  }
+
+  const tapRef = useRef(null);
+  tapRef.current = (id, rect) => {
+    if (!mode) { setAction({ id, rect }); return; }
+    if (mode.type !== "pick") return;
+    if (!mode.a) { setMode({ type: "pick", a: id }); return; }
+    const x = msgs.findIndex(m => m.id === mode.a), y = msgs.findIndex(m => m.id === id);
+    setRange([Math.min(x, y), Math.max(x, y)]);
+    setMode(null); setExporting(true);
+  };
+  const goRef = useRef(null);
+  goRef.current = goTo;
+  const onTap = React.useCallback((id, rect) => tapRef.current(id, rect), []);
+  const onQuoteTap = React.useCallback(id => goRef.current(id), []);
+
+  const menuRow = { display: "block", width: "100%", textAlign: "left", border: "none", background: "transparent", color: "#2d2a3a", padding: "12px 16px", fontSize: 14, cursor: "pointer", fontFamily: "inherit" };
+  const brief = m => (m.text || "画像").replace(/\s+/g, " ").slice(0, 24);
+  const gap = i => {
+    const at = msgs.findIndex(m => m.id === mode.id);
+    if (i === at || i === at + 1) return null;
+    return (
+      <button key={"gap" + i} onClick={() => moveTo(i)} style={{
+        display: "block", width: "calc(100% - 32px)", margin: "6px 16px 0", padding: "9px 0", borderRadius: 12, border: "1px dashed #00000022",
+        background: "transparent", color: "#00000088", fontSize: 12, cursor: "pointer", fontFamily: "inherit",
+      }}>ここへ移動</button>
+    );
+  };
+
+  const visible = msgs.slice(from);
+  return (
+    <div ref={rootRef} style={{ position: "fixed", left: 0, right: 0, top: box.top, height: box.height, zIndex: 100, display: "flex", flexDirection: "column", background: "#fbfaf8", overflow: "hidden" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 4, padding: "12px 20px 12px 8px", paddingTop: "calc(12px + env(safe-area-inset-top))", borderBottom: "1px solid #00000010", flexShrink: 0, position: "relative", zIndex: 5 }}>
+        <button onClick={onBack} aria-label="戻る" style={{ ...tkIcon, fontSize: 24 }}>‹</button>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ ...tkTitle, fontSize: 16, letterSpacing: "0.05em", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{title}</div>
+          <div style={{ fontSize: 11, color: "#00000066" }}>{speakers.length}人の参加者・{msgs.length}件の発言</div>
+        </div>
+        <button onClick={() => setMenu(v => !v)} aria-label="トークのメニュー" style={{ ...tkIcon, background: menu ? "#00000010" : "transparent" }}>≡</button>
+        {menu && (
+          <React.Fragment>
+            <div onClick={() => setMenu(false)} style={{ position: "fixed", inset: 0 }} />
+            <div style={{ position: "absolute", top: "calc(100% - 6px)", right: 20, background: "#ffffff", borderRadius: 12, border: "1px solid #00000012", boxShadow: "0 8px 24px #00000022", overflow: "hidden", minWidth: 170 }}>
+              <button style={menuRow} onClick={() => { setMenu(false); onSettings(); }}>トークの設定</button>
+              <button style={menuRow} onClick={() => { setMenu(false); onSearch(); }}>このトークを検索</button>
+              <button style={menuRow} onClick={() => { setMenu(false); setRange(null); setExporting(true); }}>書き出し</button>
+            </div>
+          </React.Fragment>
+        )}
+      </div>
+
+      <div style={{ flex: 1, minHeight: 0, background: TALK_BG }}>
+        <div ref={listRef} onScroll={e => { const el = e.currentTarget; atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60; }} style={{ height: "100%", overflowY: "auto", overscrollBehavior: "contain", WebkitOverflowScrolling: "touch", paddingBottom: 14, boxSizing: "border-box" }}>
+          {msgs.length === 0 && <div style={{ textAlign: "center", color: "#00000033", padding: "60px 20px", fontSize: 14 }}>まだ発言がありません。</div>}
+          {from > 0 && (
+            <div style={{ textAlign: "center", paddingTop: 12 }}>
+              <button onClick={() => { keepFrom.current = listRef.current.scrollHeight; setFrom(f => Math.max(0, f - TALK_PAGE)); }} style={tkBtn}>以前の発言を表示（残り{from}件）</button>
+            </div>
+          )}
+          {visible.map((m, vi) => {
+            const i = from + vi, prev = vi > 0 ? visible[vi - 1] : null;
+            const newDay = !prev || dateKey(prev.ts) !== dateKey(m.ts);
+            const live = m.quote && (liveById[m.quote.id] || m.quote);
+            return (
+              <React.Fragment key={m.id}>
+                {mode && mode.type === "move" && gap(i)}
+                {newDay && <TalkDate ts={m.ts} />}
+                <TalkBubble m={m} who={talkWho(byId, m.alterId)} quoteWho={live ? talkWho(byId, live.alterId) : null} quoteText={live ? live.text || "画像" : ""}
+                  room={room} right={room.rightIds.includes(m.alterId)} first={newDay || prev.alterId !== m.alterId}
+                  flash={flashId === m.id} picked={(!!mode && (mode.id === m.id || mode.a === m.id)) || (!!action && action.id === m.id)} onTap={onTap} onQuoteTap={onQuoteTap} />
+              </React.Fragment>
+            );
+          })}
+          {mode && mode.type === "move" && gap(msgs.length)}
+        </div>
+      </div>
+
+      {mode ? (
+        <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "12px 16px", paddingBottom: "calc(12px + env(safe-area-inset-bottom))", borderTop: "1px solid #00000010" }}>
+          <div style={{ flex: 1, fontSize: 12, color: "#00000077" }}>{mode.type === "move" ? "移動先を選んでください" : mode.a ? "最後の発言をタップ" : "最初の発言をタップ"}</div>
+          <button onClick={() => { if (mode.type === "pick") setExporting(true); setMode(null); }} style={tkBtn}>キャンセル</button>
+        </div>
+      ) : (
+        <TalkComposer room={room} speakers={speakers} speaker={speaker} onSpeaker={pickSpeaker} onSend={send} onMembers={onSettings} kb={box.kb} focusKey={focusKey}
+          note={quoteMsg ? `引用：${talkWho(byId, quoteMsg.alterId).name}「${brief(quoteMsg)}」` : ""} onNoteClose={() => setQuoteId(null)} />
+      )}
+
+      {actionMsg && (
+        <TalkMessageMenu title={`${talkWho(byId, actionMsg.alterId).name}「${brief(actionMsg)}」`} rect={action.rect} right={room.rightIds.includes(actionMsg.alterId)} box={box}
+          onClose={() => setAction(null)} items={[
+            [actionMsg.bookmarked ? "ブックマークを解除" : "ブックマーク", () => change(list => list.map(m => m.id === actionMsg.id ? { ...m, bookmarked: !m.bookmarked } : m), { updatedAt: room.updatedAt })],
+            actionMsg.text && ["コピー", () => { navigator.clipboard && navigator.clipboard.writeText(actionMsg.text).catch(() => {}); }],
+            ["引用", () => { setQuoteId(actionMsg.id); setFocusKey(n => n + 1); }],
+            ["編集", () => setEditId(actionMsg.id)],
+            msgs.length > 1 && ["移動", () => setMode({ type: "move", id: actionMsg.id })],
+            actionMsg.image && ["画像を大きく表示", () => setViewImage(actionMsg.image)],
+            ["削除", () => setDeleteId(actionMsg.id)],
+          ]} />
+      )}
+      {editMsg && (
+        <TalkEditSheet key={editId} m={editMsg}
+          speakers={speakers.some(a => a.id === editMsg.alterId) ? speakers : [{ ...talkWho(byId, editMsg.alterId), id: editMsg.alterId }, ...speakers]}
+          onSave={saveEdit} onDelete={() => setDeleteId(editId)} onClose={() => setEditId(null)} />
+      )}
+      {deleteId && <TalkConfirmDelete onDelete={() => remove(deleteId)} onClose={() => setDeleteId(null)} />}
+      {exporting && (
+        <TalkExportSheet room={room} title={title} msgs={msgs} range={range} byId={byId}
+          onPickRange={() => { setExporting(false); setMode({ type: "pick", a: null }); }} onClearRange={() => setRange(null)} onClose={() => { setExporting(false); setRange(null); }} />
+      )}
+      {viewImage && (
+        <div onClick={() => setViewImage(null)} style={{ position: "fixed", inset: 0, background: "#000000dd", zIndex: 950, display: "flex", alignItems: "center", justifyContent: "center" }}>
+          <img src={viewImage} alt="" style={{ maxWidth: "100%", maxHeight: "100%" }} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---- トーク一覧のタブ ----
+function TalkNotReady({ status }) {
+  return (
+    <div style={{ padding: "50px 24px", textAlign: "center", fontSize: 13, lineHeight: 1.9, color: "#00000066" }}>
+      {status === "loading" ? "読み込み中…" : "トークのデータを読み込めませんでした。アプリを完全に閉じて、開き直してください。保存済みのデータは変更していません。"}
+    </div>
+  );
+}
+
+function TalkTab({ store, alters, byId, onOpen, onSheet }) {
+  const { talk, setTalk, status, saveError } = store;
+  if (status !== "ready") return <TalkNotReady status={status} />;
+  const rooms = [...talk.rooms].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  const today = dateKey(Date.now());
+  const newRoom = () => onSheet({ isNew: true, room: {
+    id: uid(), name: "", memberIds: [], rightIds: [], style: talkStyle(), createdAt: Date.now(), updatedAt: Date.now(),
+  } });
+  return (
+    <div style={{ padding: "8px 16px" }}>
+      {saveError && <div style={{ padding: "10px 12px", borderRadius: 12, background: "#f3e3e3", color: "#b06b6b", fontSize: 12, lineHeight: 1.6, marginBottom: 10 }}>トークを保存できませんでした。端末の空き容量を確認し、「バックアップ/概要」からファイルに保存してください。</div>}
+      <button onClick={newRoom} disabled={!alters.length} style={{ width: "100%", padding: 11, borderRadius: 12, border: "1px dashed #00000022", background: "transparent", color: "#00000088", fontSize: 13, cursor: "pointer", fontFamily: "inherit", marginBottom: 8 }}>＋ 新しいトーク</button>
+      {rooms.length === 0 && <div style={{ textAlign: "center", color: "#00000033", padding: "40px 20px", fontSize: 14, lineHeight: 1.8 }}>{!alters.length ? "先に右上のメニューの「メンバー」から登録してください。" : "まだトークがありません。"}</div>}
+      {rooms.map(r => {
+        const list = talk.msgs[r.id] || [], last = list[list.length - 1];
+        return (
+          <div key={r.id} style={{ display: "flex", alignItems: "center", gap: 8, borderBottom: "1px solid #00000006" }}>
+            <button onClick={() => onOpen(r.id)} style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 12, textAlign: "left", border: "none", background: "transparent", padding: "12px 0", cursor: "pointer", fontFamily: "inherit" }}>
+              <TalkRoomIcon room={r} byId={byId} />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+                  <span style={{ flex: 1, minWidth: 0, ...tkTitle, fontSize: 14, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{talkRoomName(r, byId)}</span>
+                  {last && <span style={{ fontSize: 11, color: "#00000055", flexShrink: 0 }}>{dateKey(last.ts) === today ? formatTime(last.ts) : dateKey(last.ts).slice(5).replace("-", "/")}</span>}
+                </div>
+                <div style={{ fontSize: 12, color: "#00000066", marginTop: 3, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{last ? `${talkWho(byId, last.alterId).name}：${last.text || "画像"}` : "まだ発言がありません"}</div>
+              </div>
+            </button>
+            <button onClick={() => onSheet({ room: r })} aria-label={`${talkRoomName(r, byId)}の設定`} style={{ border: "none", background: "transparent", color: "#00000044", fontSize: 18, cursor: "pointer", padding: "10px 4px", lineHeight: 1 }}>⋮</button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+// ---- ルーム画面と設定。どのタブの上にも重ねて開ける（閉じると元の場所に戻る） ----
+function TalkLayer({ store, alters, byId, open, setOpen, sheet, setSheet, onSearch }) {
+  const { talk, setTalk } = store;
+  const room = open && talk.rooms.find(r => r.id === open.id);
+  function saveRoom(r) {
+    const isNew = sheet.isNew;
+    setTalk(t => isNew
+      ? { ...t, rooms: [...t.rooms, r], msgs: { ...t.msgs, [r.id]: [] } }
+      : { ...t, rooms: t.rooms.map(x => x.id === r.id ? { ...x, name: r.name, memberIds: r.memberIds, rightIds: r.rightIds, style: r.style } : x) });
+    setSheet(null);
+    if (isNew) setOpen({ id: r.id });
+  }
+  function deleteRoom(id) {
+    setTalk(t => {
+      const r = t.rooms.find(x => x.id === id);
+      if (!r) return t;
+      const msgs = { ...t.msgs };
+      delete msgs[id];
+      return { ...t, msgs, rooms: t.rooms.filter(x => x.id !== id), trash: [{ type: "room", room: r, name: talkRoomName(r, byId), msgs: t.msgs[id] || [], deletedAt: Date.now() }, ...t.trash] };
+    });
+    setSheet(null);
+    setOpen(null);
+  }
+  return (
+    <React.Fragment>
+      {room && (
+        <TalkRoom key={"room-" + room.id} room={room} msgs={talk.msgs[room.id] || []} alters={alters} byId={byId} jump={open.msgId ? open : null} setTalk={setTalk}
+          onBack={() => setOpen(null)} onSettings={() => setSheet({ room })} onSearch={() => { setOpen(null); onSearch(room.id); }} />
+      )}
+      {sheet && <TalkRoomSheet key={"sheet-" + sheet.room.id} room={sheet.room} isNew={sheet.isNew} alters={alters} onSave={saveRoom} onDelete={() => deleteRoom(sheet.room.id)} onClose={() => setSheet(null)} />}
+    </React.Fragment>
+  );
+}
+
+// iPhoneでは16px未満の入力欄を押すと画面が自動で拡大され、トーク画面の配置が崩れる。開いている間だけ抑える
+function useNoAutoZoom(active) {
+  useEffect(() => {
+    const ios = /iP(hone|ad|od)/.test(navigator.userAgent) || (/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+    const meta = document.querySelector('meta[name="viewport"]');
+    if (!active || !ios || !meta) return;
+    const old = meta.content;
+    meta.content = old + ", maximum-scale=1";
+    return () => { meta.content = old; };
+  }, [active]);
+}
+
+// ---- ごみ箱に出すトークの項目 ----
+function TalkTrash({ store, alters, fmtExpire }) {
+  const { talk, setTalk } = store;
+  if (!talk.trash.length) return null;
+  const byId = {};
+  Object.keys(talk.ghosts).forEach(id => { byId[id] = talk.ghosts[id]; });
+  alters.forEach(a => { byId[a.id] = a; });
+  const drop = entry => setTalk(t => ({
+    ...t, trash: t.trash.filter(x => x !== entry && !(entry.type === "room" && x.type === "msg" && x.roomId === entry.room.id)),
+  }));
+  const restore = entry => setTalk(t => {
+    const trash = t.trash.filter(x => x !== entry);
+    if (entry.type === "room") {
+      return { ...t, trash, rooms: [...t.rooms, entry.room], msgs: { ...t.msgs, [entry.room.id]: entry.msgs } };
+    }
+    const list = t.msgs[entry.roomId];
+    if (!list) return t;
+    const n = [...list];
+    const at = entry.prevId ? n.findIndex(m => m.id === entry.prevId) : -1;
+    if (entry.prevId && at < 0) { // 直前の発言がもう無いときは時刻の位置へ
+      let i = n.length;
+      while (i > 0 && n[i - 1].ts > entry.msg.ts) i--;
+      n.splice(i, 0, entry.msg);
+    } else n.splice(at + 1, 0, entry.msg);
+    return { ...t, trash, msgs: { ...t.msgs, [entry.roomId]: n } };
+  });
+  return (
+    <div style={{ margin: "0 12px 12px", border: "1px solid #00000012", borderRadius: 14, overflow: "hidden" }}>
+      <div style={{ fontSize: 11, color: "#00000055", padding: "10px 14px 8px", fontWeight: 700 }}>削除されたトーク</div>
+      {talk.trash.map((e, i) => {
+        const isRoom = e.type === "room", roomGone = !isRoom && !talk.msgs[e.roomId];
+        return (
+          <div key={i + "-" + e.deletedAt} style={{ padding: "12px 14px", borderTop: "1px solid #00000008" }}>
+            <div style={{ fontSize: 13, fontWeight: 700, color: "#2d2a3a", marginBottom: 4 }}>{isRoom ? `${e.name}（${e.msgs.length}件の発言）` : <span style={{ color: talkWho(byId, e.msg.alterId).color }}>{talkWho(byId, e.msg.alterId).name}</span>}</div>
+            {!isRoom && <div style={{ fontSize: 13, lineHeight: 1.7, color: "#3a3548", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{e.msg.text || "画像"}</div>}
+            {!isRoom && <div style={{ fontSize: 11, color: "#00000066", marginTop: 4 }}>{e.roomName} の発言{roomGone ? "。先にトーク本体を復元してください" : ""}</div>}
+            <div style={{ fontSize: 10, color: "#00000055", marginTop: 6 }}>{fmtExpire(e.deletedAt)}</div>
+            <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+              <button disabled={roomGone} onClick={() => restore(e)} style={{ fontSize: 12, padding: "5px 14px", borderRadius: 10, border: "1px solid #00000012", background: "#00000006", color: "#00000059", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", opacity: roomGone ? 0.4 : 1 }}>復元</button>
+              <button onClick={() => drop(e)} style={{ fontSize: 12, padding: "5px 14px", borderRadius: 12, border: "1px solid #00000014", background: "transparent", color: "#00000066", cursor: "pointer", fontFamily: "inherit" }}>完全に削除</button>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+// 設定画面の一覧。チェックで表示・非表示、▲▼で並べ替え
+function OrderList({ items, value, onChange, defaults, locked, name }) {
+  const move = (i, dir) => onChange(v => {
+    const order = [...v.order], [k] = order.splice(i, 1);
+    order.splice(i + dir, 0, k);
+    return { ...v, order };
+  });
+  const toggle = k => onChange(v => ({ ...v, hidden: v.hidden.includes(k) ? v.hidden.filter(x => x !== k) : [...v.hidden, k] }));
+  const arrow = off => ({ ...tkIcon, width: 36, fontSize: 12, color: off ? "#00000022" : "#00000077", cursor: off ? "default" : "pointer" });
+  return (
+    <div role="group" aria-label={name}>
+      {value.order.map((k, i) => {
+        const label = items.find(x => x[0] === k)[1];
+        const on = !value.hidden.includes(k), lock = k === locked, last = i === value.order.length - 1;
+        return (
+          <div key={k} style={{ display: "flex", alignItems: "center", gap: 4, borderBottom: "1px solid #00000006" }}>
+            <button onClick={() => toggle(k)} disabled={lock} aria-pressed={on} style={{
+              flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 10, border: "none", background: "transparent", textAlign: "left",
+              padding: "13px 0", fontSize: 14, color: on ? "#2d2a3a" : "#00000044", cursor: lock ? "default" : "pointer", fontFamily: "inherit",
+            }}>
+              <span style={{ display: "inline-flex", opacity: lock ? 0.4 : 1 }}><CheckMark on={on} /></span>{label}
+              {lock && <span style={{ fontSize: 11, color: "#00000044" }}>常に表示</span>}
+            </button>
+            <button onClick={() => move(i, -1)} disabled={i === 0} aria-label={`${label}を上へ`} style={arrow(i === 0)}>▲</button>
+            <button onClick={() => move(i, 1)} disabled={last} aria-label={`${label}を下へ`} style={arrow(last)}>▼</button>
+          </div>
+        );
+      })}
+      <button onClick={() => onChange(() => defaults)} style={{ ...tkBtn, marginTop: 16 }}>初期の並びに戻す</button>
+    </div>
+  );
+}
+
 function App() {
   const [alters, setAlters] = useState([]);
   const [posts, setPosts] = useState([]);
@@ -392,6 +1799,7 @@ function App() {
   const [trash, setTrash] = useState([]); // { post, deletedAt } kept for 1 day
   const [activeAlterId, setActiveAlterId] = useState(null);
   const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const [draft, setDraft] = useState("");
   const [draftTags, setDraftTags] = useState("");
   const [draftImage, setDraftImage] = useState(null);
@@ -401,6 +1809,7 @@ function App() {
   const [votePicker, setVotePicker] = useState(null); // { postId, optionId }
   const [tab, setTab] = useState("timeline"); // timeline | members | data
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menu, setMenu] = useState(DEFAULT_MENU); // { order, hidden }
   const [addForm, setAddForm] = useState({ name: "", emoji: "", color: "#c4b5fd", bio: "" });
   const [showAdd, setShowAdd] = useState(false);
   const [editingId, setEditingId] = useState(null);
@@ -442,6 +1851,37 @@ function App() {
   const [statsYear, setStatsYear] = useState(() => new Date().getFullYear());
   const [statsMonth, setStatsMonth] = useState(() => { const d = new Date(); return d.getFullYear() * 12 + d.getMonth(); }); // months since year 0
   const [statsMenuOpenKey, setStatsMenuOpenKey] = useState(null);
+  const talkStore = useTalkStore();
+  const { talk, setTalk } = talkStore;
+  const [talkOpen, setTalkOpen] = useState(null);   // { id, msgId? } 開いているルーム
+  const [talkSheet, setTalkSheet] = useState(null); // { room, isNew? } 作成・設定
+  const [talkOnly, setTalkOnly] = useState(false);
+  const [searchRoom, setSearchRoom] = useState(null);
+  const [tagFilterExpanded, setTagFilterExpanded] = useState(false);
+  const [resultLimit, setResultLimit] = useState(100);
+  useNoAutoZoom(tab === "talk" || !!talkOpen || !!talkSheet);
+  const talkById = React.useMemo(() => {
+    const o = {};
+    Object.keys(talk.ghosts).forEach(id => { o[id] = { id, ...talk.ghosts[id] }; });
+    alters.forEach(a => { o[a.id] = a; });
+    return o;
+  }, [alters, talk.ghosts]);
+  // 検索・カレンダー・ブックマーク・統計用に、トークの発言を投稿と同じ形にそろえる
+  const needTalkEntries = tab === "search" || tab === "bookmarks" || tab === "stats";
+  const talkEntries = React.useMemo(() => {
+    if (!needTalkEntries) return [];
+    return talk.rooms.flatMap(r => {
+      const roomName = talkRoomName(r, talkById), named = !!r.name;
+      return (talk.msgs[r.id] || []).map(m => {
+        const w = talkWho(talkById, m.alterId);
+        return {
+          id: m.id, kind: "talk", roomId: r.id, roomName, named, alterId: m.alterId, alterName: w.name, alterColor: w.color, alterEmoji: w.emoji,
+          content: m.text || "", image: m.image || null, tags: [], ts: m.ts, bookmarked: !!m.bookmarked,
+        };
+      });
+    });
+  }, [needTalkEntries, talk.rooms, talk.msgs, talkById]);
+  useEffect(() => setResultLimit(100), [searchQuery, selectedTag, selectedMember, selectedDate, imageOnly, switchOnly, pollOnly, talkOnly, searchRoom, tab]);
 
   useEffect(() => {
     let cancelled = false;
@@ -450,6 +1890,9 @@ function App() {
       setAlters(data.alters);
       setPosts(data.posts);
       setStatsOrder(data.statsOrder);
+      setMenu(data.menu);
+      // タイムラインを隠しているときは、メニューの先頭の画面から始める
+      if (data.menu.hidden.includes("timeline")) setTab(data.menu.order.find(k => !data.menu.hidden.includes(k)));
       // Keep deleted posts for 1 day only
       const cutoff = Date.now() - 24 * 60 * 60 * 1000;
       setTrash((data.trash || []).filter(t => t.deletedAt >= cutoff));
@@ -465,7 +1908,7 @@ function App() {
         if (saved.draftImage) setDraftImage(saved.draftImage);
       }
       setLoaded(true);
-    }).catch(() => setLoaded(true));
+    }).catch(() => { if (!cancelled) setLoadError(true); }); // loadedをfalseのままにして、保存を止める
     return () => { cancelled = true; };
   }, []);
 
@@ -484,17 +1927,17 @@ function App() {
   useEffect(() => {
     if (!loaded) return;
     const t = setTimeout(() => {
-      idbSave({ alters, posts, statsOrder, trash }).catch(() => {});
+      idbSave({ alters, posts, statsOrder, trash, menu }).catch(() => {});
     }, 400);
     return () => clearTimeout(t);
-  }, [alters, posts, statsOrder, trash, loaded]);
+  }, [alters, posts, statsOrder, trash, menu, loaded]);
 
   // Flush latest data immediately when the app is hidden/closed (covers the debounce gap)
   useEffect(() => {
     if (!loaded) return;
     const flush = () => {
       if (document.visibilityState === "hidden") {
-        idbSave({ alters, posts, statsOrder, trash }).catch(() => {});
+        idbSave({ alters, posts, statsOrder, trash, menu }).catch(() => {});
       }
     };
     document.addEventListener("visibilitychange", flush);
@@ -503,7 +1946,7 @@ function App() {
       document.removeEventListener("visibilitychange", flush);
       window.removeEventListener("pagehide", flush);
     };
-  }, [alters, posts, statsOrder, loaded]);
+  }, [alters, posts, statsOrder, trash, menu, loaded]);
 
   // Purge trash items older than 1 day (checked when trash changes)
   useEffect(() => {
@@ -513,6 +1956,23 @@ function App() {
       setTrash(prev => prev.filter(t => t.deletedAt >= cutoff));
     }
   }, [trash, loaded]);
+  useEffect(() => {
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    if (talk.trash.some(t => t.deletedAt < cutoff)) {
+      setTalk(t => ({ ...t, trash: t.trash.filter(x => x.deletedAt >= cutoff) }));
+    }
+  }, [talk.trash, tab]);
+
+  if (loadError) {
+    return (
+      <div style={{ padding: "30vh 24px 0", textAlign: "center", color: "#00000077", fontSize: 13, lineHeight: 1.9 }}>
+        データを読み込めませんでした。<br />保存済みのデータを守るため、保存を止めています。
+        <div style={{ marginTop: 16 }}>
+          <button onClick={() => window.location.reload()} style={{ ...tkWideMain, padding: "10px 24px" }}>もう一度読み込む</button>
+        </div>
+      </div>
+    );
+  }
 
   if (!loaded) {
     return (
@@ -528,8 +1988,10 @@ function App() {
   const activeAlter = alters.find(a => a.id === activeAlterId) || null;
   const replyAlter = alters.find(a => a.id === replyAlterId) || null;
 
+  const talkCount = Object.values(talk.msgs).reduce((n, l) => n + l.length, 0);
+
   // Backup reminder: show when there is data and it's been a while (or never) since a file export.
-  const backupDue = !backupReminderDismissed && posts.length > 0 &&
+  const backupDue = !backupReminderDismissed && (posts.length > 0 || talkCount > 0) &&
     (lastBackupAt == null || (Date.now() - lastBackupAt) > BACKUP_REMIND_DAYS * 24 * 60 * 60 * 1000);
 
   // --- Search / history derived data ---
@@ -553,18 +2015,26 @@ function App() {
   });
   allEntries.sort((a, b) => b.ts - a.ts);
 
-  const bookmarkedEntries = allEntries.filter(e => e.bookmarked);
+  // 投稿とトークを合わせた一覧（統計では両方を「記録」と数える。メンバー一覧の件数は投稿のみ）
+  const searchEntries = talkEntries.length ? [...allEntries, ...talkEntries].sort((a, b) => b.ts - a.ts) : allEntries;
+  const searchRoomObj = searchRoom && talk.rooms.find(r => r.id === searchRoom);
+  const searchRoomName = searchRoomObj ? talkRoomName(searchRoomObj, talkById) : null;
+  const openTalk = (id, msgId) => setTalkOpen({ id, msgId });
+
+  const bookmarkedEntries = searchEntries.filter(e => e.bookmarked);
 
   const allTags = Array.from(new Set(posts.flatMap(p => p.tags || []))).sort();
 
   const postsByDate = {};
-  allEntries.forEach(e => {
+  searchEntries.forEach(e => {
     const k = dateKey(e.ts);
     postsByDate[k] = (postsByDate[k] || 0) + 1;
   });
 
   const q = searchQuery.trim().toLowerCase();
-  const filteredPosts = allEntries.filter(e => {
+  const filteredPosts = tab !== "search" ? [] : searchEntries.filter(e => {
+    if (talkOnly && e.kind !== "talk") return false;
+    if (searchRoomName && e.roomId !== searchRoom) return false;
     if (selectedTag && !(e.tags || []).includes(selectedTag)) return false;
     if (selectedMember && e.alterId !== selectedMember) return false;
     if (selectedDate && dateKey(e.ts) !== selectedDate) return false;
@@ -575,16 +2045,18 @@ function App() {
       const alterName = (alters.find(a => a.id === e.alterId) || { name: e.alterName }).name || "";
       const inContent = (e.content || "").toLowerCase().includes(q) || alterName.toLowerCase().includes(q);
       const inTags = (e.tags || []).some(t => t.toLowerCase().includes(q));
-      if (!inContent && !inTags) return false;
+      const room = (e.roomName || "").toLowerCase();
+      const inRoom = e.kind === "talk" && (e.named ? room.includes(q) : room === q);
+      if (!inContent && !inTags && !inRoom) return false;
     }
     return true;
   });
 
-  const hasActiveFilter = !!(q || selectedTag || selectedMember || selectedDate || imageOnly || switchOnly || pollOnly);
+  const hasActiveFilter = !!(q || selectedTag || selectedMember || selectedDate || imageOnly || switchOnly || pollOnly || talkOnly || searchRoomName);
 
   // Year options for the calendar selector: span post years + current + a small margin
   const nowYear = new Date().getFullYear();
-  const postYears = allEntries.map(e => new Date(e.ts).getFullYear());
+  const postYears = Array.from(new Set(searchEntries.map(e => new Date(e.ts).getFullYear())));
   const minYear = Math.min(nowYear, calendarMonth.y, ...(postYears.length ? postYears : [nowYear]));
   const maxYear = Math.max(nowYear, calendarMonth.y, ...(postYears.length ? postYears : [nowYear]));
   const calendarYears = [];
@@ -593,7 +2065,7 @@ function App() {
   // --- Stats derived data ---
 
   const monthlyCounts = Array.from({ length: 12 }, () => 0);
-  allEntries.forEach(e => {
+  searchEntries.forEach(e => {
     const d = new Date(e.ts);
     if (d.getFullYear() === statsYear) monthlyCounts[d.getMonth()]++;
   });
@@ -603,15 +2075,15 @@ function App() {
   // --- Member breakdown ---
   const memberCounts = alters.map(a => ({
     alter: a,
-    count: allEntries.filter(e => e.alterId === a.id).length,
+    count: searchEntries.filter(e => e.alterId === a.id).length,
   })).sort((a, b) => b.count - a.count);
-  const memberTotal = allEntries.length;
+  const memberTotal = searchEntries.length;
   const maxMemberCount = Math.max(1, ...memberCounts.map(m => m.count));
 
   // --- Time-of-day breakdown ---
   // 0: 朝 5-11, 1: 昼 11-17, 2: 夜 17-23, 3: 深夜 23-5
   const timeOfDayCounts = [0, 0, 0, 0];
-  allEntries.forEach(e => {
+  searchEntries.forEach(e => {
     const h = new Date(e.ts).getHours();
     let idx;
     if (h >= 5 && h < 11) idx = 0;
@@ -623,7 +2095,7 @@ function App() {
 
   // --- Weekday breakdown (0:Sun ... 6:Sat) ---
   const weekdayCounts = [0, 0, 0, 0, 0, 0, 0];
-  allEntries.forEach(e => {
+  searchEntries.forEach(e => {
     weekdayCounts[new Date(e.ts).getDay()]++;
   });
 
@@ -632,7 +2104,7 @@ function App() {
   const monthlyMonth = statsMonth % 12; // 0-11
   const daysInMonth = new Date(monthlyYear, monthlyMonth + 1, 0).getDate();
   const dailyCounts = new Array(daysInMonth).fill(0);
-  allEntries.forEach(e => {
+  searchEntries.forEach(e => {
     const d = new Date(e.ts);
     if (d.getFullYear() === monthlyYear && d.getMonth() === monthlyMonth) {
       dailyCounts[d.getDate() - 1]++;
@@ -698,24 +2170,9 @@ function App() {
     setPosts(prev => [newPost, ...prev]);
   }
 
-  function tsToLocalInput(ts) {
-    const d = new Date(ts);
-    const pad = n => String(n).padStart(2, "0");
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  }
-
   function startEditSwitchTime(p) {
     setEditingSwitchId(p.id);
     setSwitchTsDraft(tsToLocalInput(p.ts));
-  }
-
-  function parseLocalInput(s) {
-    // datetime-local value: "YYYY-MM-DDTHH:MM" (seconds optional). iOS Safari fails
-    // to parse this via new Date(), so build the Date from parts manually.
-    const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(s || "");
-    if (!m) return NaN;
-    const d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], m[6] ? +m[6] : 0);
-    return d.getTime();
   }
 
   function saveSwitchTime(postId) {
@@ -833,6 +2290,7 @@ function App() {
 
   function emptyTrash() {
     setTrash([]);
+    setTalk(t => ({ ...t, trash: [] }));
   }
 
   function toggleBookmarkPost(postId) {
@@ -880,6 +2338,19 @@ function App() {
     setPosts(prev => prev.map(p => p.id === postId
       ? { ...p, replies: (p.replies || []).map(r => r.id === replyId ? { ...r, bookmarked: !r.bookmarked } : r) }
       : p));
+  }
+
+  function unbookmarkTalk(roomId, msgId) {
+    setTalk(t => ({ ...t, msgs: { ...t.msgs, [roomId]: t.msgs[roomId].map(m => m.id === msgId ? { ...m, bookmarked: false } : m) } }));
+  }
+
+  // 「このトークを検索」：条件をいったん消して、そのトークだけに絞る
+  function searchInTalk(roomId) {
+    setSearchQuery(""); setSelectedTag(null); setSelectedMember(null); setSelectedDate(null);
+    setImageOnly(false); setSwitchOnly(false); setPollOnly(false);
+    setTalkOnly(true); setSearchRoom(roomId);
+    setTab("search");
+    window.scrollTo(0, 0);
   }
 
   function startEditPost(p) {
@@ -981,6 +2452,10 @@ function App() {
     const remaining = alters.filter(a => a.id !== alterId);
     setAlters(remaining);
     const now = Date.now();
+    // トークの発言は残すので、名前と色だけ控えておく
+    if (target) {
+      setTalk(t => ({ ...t, ghosts: { ...t.ghosts, [alterId]: { name: target.name, color: target.color, emoji: target.emoji } } }));
+    }
     if (!keepPosts) {
       // Move the member's own posts to trash (whole posts), and strip their replies from others
       const toTrash = posts.filter(p => p.alterId === alterId).map(p => ({ post: p, deletedAt: now }));
@@ -1030,7 +2505,7 @@ function App() {
   }
 
   async function downloadBackup() {
-    const text = JSON.stringify({ alters, posts, statsOrder, trash });
+    const text = JSON.stringify({ alters, posts, statsOrder, trash, menu, ...(talkStore.status === "ready" ? { talk } : {}) });
     const now = new Date();
     const pad = n => String(n).padStart(2, "0");
     const filename = `jinkaku-memo-backup-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}.json`;
@@ -1071,14 +2546,17 @@ function App() {
       if (Array.isArray(data.alters)) setAlters(data.alters);
       if (Array.isArray(data.posts)) setPosts(data.posts);
       if (Array.isArray(data.trash)) setTrash(data.trash);
+      if (data.menu) setMenu(normalizeMenu(data.menu));
       if (Array.isArray(data.statsOrder)) {
         const restored = data.statsOrder.filter(k => DEFAULT_STATS_ORDER.includes(k));
         DEFAULT_STATS_ORDER.forEach(k => { if (!restored.includes(k)) restored.push(k); });
         setStatsOrder(restored);
       }
       if (data.alters && data.alters.length > 0) setActiveAlterId(data.alters[0].id);
+      const hasTalk = !!data.talk && Array.isArray(data.talk.rooms);
+      if (hasTalk) talkStore.replaceTalk(data.talk);
       markBackedUp();
-      setImportMessage("復元しました。");
+      setImportMessage(hasTalk || talkCount === 0 ? "復元しました。" : "復元しました。このファイルにはトークのデータがないため、トークは今のまま残しています。");
     } catch {
       setImportMessage("読み込みに失敗しました。ファイルの形式を確認してください。");
     }
@@ -1098,8 +2576,10 @@ function App() {
     setStatsOrder(DEFAULT_STATS_ORDER);
     setActiveAlterId(null);
     setTrash([]);
-    idbSave({ alters: [], posts: [], statsOrder: DEFAULT_STATS_ORDER, trash: [] }).catch(() => {});
-    try { localStorage.removeItem(STORAGE_KEY); } catch {}
+    setMenu(DEFAULT_MENU);
+    idbSave({ alters: [], posts: [], statsOrder: DEFAULT_STATS_ORDER, trash: [], menu: DEFAULT_MENU }).catch(() => {});
+    talkStore.replaceTalk(null);
+    try { localStorage.removeItem(STORAGE_KEY); localStorage.removeItem(TALK_DRAFTS_KEY); } catch {}
   }
 
   const inputStyle = {
@@ -1217,6 +2697,7 @@ function App() {
           onDone={(img, avg) => { if (cropCb) cropCb(img, avg); closeCropper(); }}
         />
       )}
+      <TalkLayer store={talkStore} alters={alters} byId={talkById} open={talkOpen} setOpen={setTalkOpen} sheet={talkSheet} setSheet={setTalkSheet} onSearch={searchInTalk} />
       {votePicker && (
         <div onClick={() => setVotePicker(null)} style={{
           position: "fixed", inset: 0, background: "#00000066", zIndex: 1000,
@@ -1261,9 +2742,9 @@ function App() {
       }}>
         <div onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })} style={{ flex: 1, cursor: "pointer" }}>
           <div style={{ fontWeight: 700, fontSize: 16, letterSpacing: "0.05em" }}>
-            {tab === "members" ? "メンバー" : tab === "data" ? "バックアップ/概要" : tab === "search" ? "検索" : tab === "stats" ? "統計" : tab === "bookmarks" ? "ブックマーク" : tab === "trash" ? "ごみ箱" : "人格メモ"}
+            {tab === "talk" ? "トーク" : tab === "members" ? "メンバー" : tab === "data" ? "バックアップ/概要" : tab === "settings" ? "設定" : tab === "search" ? "検索" : tab === "stats" ? "統計" : tab === "bookmarks" ? "ブックマーク" : tab === "trash" ? "ごみ箱" : "人格メモ"}
           </div>
-          <div style={{ fontSize: 11, color: "#00000066" }}>{alters.length}人のメンバー・{allEntries.length}件の投稿</div>
+          <div style={{ fontSize: 11, color: "#00000066" }}>{tab === "talk" ? `${talk.rooms.length}件のトーク・${talkCount}件の発言` : `${alters.length}人のメンバー・${tab === "stats" ? `${searchEntries.length}件の記録` : `${allEntries.length}件の投稿`}`}</div>
         </div>
         {/* Menu button */}
         <div style={{ position: "relative" }}>
@@ -1274,13 +2755,13 @@ function App() {
           }}>≡</button>
           {menuOpen && (
             <React.Fragment>
-              <div onClick={() => setMenuOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 25 }} />
+              <div onClick={() => setMenuOpen(false)} style={{ position: "fixed", top: 0, left: 0, width: "100vw", height: "100vh", zIndex: 25 }} />
               <div style={{
                 position: "absolute", top: 46, right: 0, zIndex: 30,
                 background: "#ffffff", borderRadius: 12, border: "1px solid #00000012",
                 boxShadow: "0 8px 24px #00000022", overflow: "hidden", minWidth: 160,
               }}>
-                {[["timeline", "タイムライン"], ["members", "メンバー"], ["search", "検索"], ["stats", "統計"], ["bookmarks", "ブックマーク"], ["trash", "ごみ箱"], ["data", "バックアップ/概要"]].map(([k, l]) => (
+                {menu.order.filter(k => !menu.hidden.includes(k)).map(k => MENU_ITEMS.find(x => x[0] === k)).map(([k, l]) => (
                   <button key={k} onClick={() => { setTab(k); setMenuOpen(false); window.scrollTo({ top: 0, behavior: "smooth" }); }} style={{
                     display: "block", width: "100%", textAlign: "left", border: "none",
                     background: tab === k ? "#00000008" : "transparent",
@@ -1859,6 +3340,9 @@ function App() {
           </div>
         )}
 
+        {/* Talk */}
+        {tab === "talk" && <TalkTab store={talkStore} alters={alters} byId={talkById} onOpen={openTalk} onSheet={setTalkSheet} />}
+
         {/* Search / History */}
         {tab === "search" && (
           <div style={{ padding: "8px 16px" }}>
@@ -1867,7 +3351,7 @@ function App() {
             <input
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              placeholder="キーワードで検索（本文・タグ・名前）"
+              placeholder="キーワードで検索（本文・タグ・名前・トーク名）"
               style={{
                 width: "100%", background: "#00000006", border: "1px solid #00000012",
                 borderRadius: 10, padding: "10px 12px", color: "#2d2a3a",
@@ -1879,7 +3363,7 @@ function App() {
             {/* Member search */}
             {alters.length > 0 && (
               <div style={{ marginBottom: 16 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: memberFilterExpanded ? 8 : 0 }}>
                   <div style={{ fontSize: 12, color: "#00000066" }}>メンバーで絞り込み</div>
                   <button onClick={() => setMemberFilterExpanded(v => !v)} style={{
                     border: "none", background: "transparent", color: "#00000077",
@@ -1913,8 +3397,14 @@ function App() {
             {/* Tag search */}
             {allTags.length > 0 && (
               <div style={{ marginBottom: 16 }}>
-                <div style={{ fontSize: 12, color: "#00000066", marginBottom: 8 }}>タグで絞り込み</div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: tagFilterExpanded ? 8 : 0 }}>
+                  <div style={{ fontSize: 12, color: "#00000066" }}>タグで絞り込み</div>
+                  <button onClick={() => setTagFilterExpanded(v => !v)} aria-label={tagFilterExpanded ? "タグの絞り込みを閉じる" : "タグの絞り込みを表示"} style={{
+                    border: "none", background: "transparent", color: "#00000077",
+                    fontSize: 12, cursor: "pointer", fontFamily: "inherit", padding: 0,
+                  }}>{tagFilterExpanded ? "閉じる ▲" : "表示 ▼"}</button>
+                </div>
+                <div style={{ display: tagFilterExpanded ? "flex" : "none", flexWrap: "wrap", gap: 6 }}>
                   {allTags.map(t => (
                     <button key={t} onClick={() => setSelectedTag(prev => prev === t ? null : t)} style={{
                       fontSize: 12, borderRadius: 14, padding: "5px 12px", cursor: "pointer", fontFamily: "inherit",
@@ -1927,7 +3417,7 @@ function App() {
               </div>
             )}
 
-            {/* Image filter */}
+            {/* Other filters */}
             <div style={{ marginBottom: 16 }}>
               <div style={{ fontSize: 12, color: "#00000066", marginBottom: 8 }}>その他の絞り込み</div>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -1937,6 +3427,12 @@ function App() {
                   background: switchOnly ? "#00000008" : "#ffffff",
                   color: "#2d2a3a", fontWeight: switchOnly ? 500 : 400,
                 }}>交代</button>
+                <button onClick={() => setTalkOnly(v => !v)} style={{
+                  fontSize: 12, borderRadius: 14, padding: "5px 12px", cursor: "pointer", fontFamily: "inherit",
+                  border: talkOnly ? "1px solid #00000018" : "1px solid #00000012",
+                  background: talkOnly ? "#00000008" : "#ffffff",
+                  color: "#2d2a3a", fontWeight: talkOnly ? 500 : 400,
+                }}>トーク</button>
                 <button onClick={() => setImageOnly(v => !v)} style={{
                   fontSize: 12, borderRadius: 14, padding: "5px 12px", cursor: "pointer", fontFamily: "inherit",
                   border: imageOnly ? "1px solid #00000018" : "1px solid #00000012",
@@ -2041,8 +3537,9 @@ function App() {
                 {switchOnly && <span style={{ background: "#00000008", borderRadius: 12, padding: "3px 10px" }}>交代</span>}
                 {imageOnly && <span style={{ background: "#00000008", borderRadius: 12, padding: "3px 10px" }}>画像つき</span>}
                 {pollOnly && <span style={{ background: "#00000008", borderRadius: 12, padding: "3px 10px" }}>アンケート</span>}
+                {(talkOnly || searchRoomName) && <span style={{ background: "#00000008", borderRadius: 12, padding: "3px 10px" }}>トーク{searchRoomName ? `：${searchRoomName}` : ""}</span>}
                 {selectedDate && <span style={{ background: "#00000008", borderRadius: 12, padding: "3px 10px" }}>{formatDateLabel(selectedDate)}</span>}
-                <button onClick={() => { setSearchQuery(""); setSelectedTag(null); setSelectedMember(null); setSelectedDate(null); setImageOnly(false); setSwitchOnly(false); setPollOnly(false); }} style={{
+                <button onClick={() => { setSearchQuery(""); setSelectedTag(null); setSelectedMember(null); setSelectedDate(null); setImageOnly(false); setSwitchOnly(false); setPollOnly(false); setTalkOnly(false); setSearchRoom(null); }} style={{
                   border: "none", background: "transparent", color: "#00000077", fontSize: 12, cursor: "pointer", textDecoration: "underline",
                 }}>クリア</button>
               </div>
@@ -2050,15 +3547,15 @@ function App() {
 
             {/* Results */}
             <div style={{ fontSize: 12, color: "#00000044", marginBottom: 6 }}>
-              {hasActiveFilter ? `${filteredPosts.length}件見つかりました` : `すべての投稿（${allEntries.length}件）`}
+              {hasActiveFilter ? `${filteredPosts.length}件見つかりました` : `すべての投稿とトーク（${searchEntries.length}件）`}
             </div>
             {filteredPosts.length === 0 && (
-              <div style={{ textAlign: "center", color: "#00000033", padding: "30px 20px", fontSize: 14 }}>該当する投稿がありません。</div>
+              <div style={{ textAlign: "center", color: "#00000033", padding: "30px 20px", fontSize: 14 }}>該当する投稿やトークがありません。</div>
             )}
-            {filteredPosts.map(e => {
+            {filteredPosts.slice(0, resultLimit).map(e => {
               const alter = alters.find(a => a.id === e.alterId) || { name: e.alterName, color: e.alterColor, emoji: e.alterEmoji };
               return (
-                <div key={`${e.kind}-${e.id}`} style={{ padding: "12px 0", borderBottom: "1px solid #00000006", display: "flex", gap: 10 }}>
+                <div key={`${e.kind}-${e.id}`} onClick={e.kind === "talk" ? () => openTalk(e.roomId, e.id) : undefined} style={{ padding: "12px 0", borderBottom: "1px solid #00000006", display: "flex", gap: 10, cursor: e.kind === "talk" ? "pointer" : "default" }}>
                   <Avatar alter={alter} size={32} />
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginBottom: 4, flexWrap: "wrap" }}>
@@ -2067,10 +3564,16 @@ function App() {
                       {e.kind === "reply" && (
                         <span style={{ fontSize: 11, color: "#00000066", background: "#00000006", borderRadius: 10, padding: "1px 8px" }}>返信</span>
                       )}
+                      {e.kind === "talk" && (
+                        <span style={{ fontSize: 11, color: "#00000066", background: "#00000006", borderRadius: 10, padding: "1px 8px" }}>トーク</span>
+                      )}
                       {e.isSwitch && (
                         <span style={{ fontSize: 11, color: "#00000066", background: "#00000006", borderRadius: 10, padding: "1px 8px" }}>交代</span>
                       )}
                     </div>
+                    {e.kind === "talk" && (
+                      <div style={{ fontSize: 11, color: "#00000044", marginBottom: 4, paddingLeft: 8, borderLeft: "2px solid #00000012" }}>{e.roomName}</div>
+                    )}
                     {e.kind === "reply" && (
                       <div style={{ fontSize: 11, color: "#00000044", marginBottom: 4, paddingLeft: 8, borderLeft: "2px solid #00000012" }}>
                         {e.parentAlterName} への返信：{(e.parentContent || "").slice(0, 40)}{(e.parentContent || "").length > 40 ? "…" : ""}
@@ -2094,6 +3597,12 @@ function App() {
                 </div>
               );
             })}
+            {filteredPosts.length > resultLimit && (
+              <button onClick={() => setResultLimit(n => n + 100)} style={{
+                width: "100%", padding: "10px", borderRadius: 12, border: "1px solid #00000014", marginTop: 12,
+                background: "transparent", color: "#00000077", fontWeight: 600, fontSize: 13, cursor: "pointer", fontFamily: "inherit",
+              }}>さらに表示（残り{filteredPosts.length - resultLimit}件）</button>
+            )}
           </div>
         )}
 
@@ -2105,13 +3614,13 @@ function App() {
             </div>
             {bookmarkedEntries.length === 0 && (
               <div style={{ textAlign: "center", color: "#00000033", padding: "30px 20px", fontSize: 14, lineHeight: 1.8 }}>
-                ブックマークはまだありません。<br />投稿や返信の「⋮」メニューから追加できます。
+                ブックマークはまだありません。<br />投稿や返信の「⋮」メニュー、<br />トークの発言をタップしたメニューから追加できます。
               </div>
             )}
             {bookmarkedEntries.map(e => {
               const alter = alters.find(a => a.id === e.alterId) || { name: e.alterName, color: e.alterColor, emoji: e.alterEmoji };
               return (
-                <div key={`${e.kind}-${e.id}`} style={{ padding: "12px 0", borderBottom: "1px solid #00000006", display: "flex", gap: 10 }}>
+                <div key={`${e.kind}-${e.id}`} onClick={e.kind === "talk" ? () => openTalk(e.roomId, e.id) : undefined} style={{ padding: "12px 0", borderBottom: "1px solid #00000006", display: "flex", gap: 10, cursor: e.kind === "talk" ? "pointer" : "default" }}>
                   <Avatar alter={alter} size={32} />
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginBottom: 4, flexWrap: "wrap" }}>
@@ -2120,7 +3629,13 @@ function App() {
                       {e.kind === "reply" && (
                         <span style={{ fontSize: 11, color: "#00000066", background: "#00000006", borderRadius: 10, padding: "1px 8px" }}>返信</span>
                       )}
+                      {e.kind === "talk" && (
+                        <span style={{ fontSize: 11, color: "#00000066", background: "#00000006", borderRadius: 10, padding: "1px 8px" }}>トーク</span>
+                      )}
                     </div>
+                    {e.kind === "talk" && (
+                      <div style={{ fontSize: 11, color: "#00000044", marginBottom: 4, paddingLeft: 8, borderLeft: "2px solid #00000012" }}>{e.roomName}</div>
+                    )}
                     {e.kind === "reply" && (
                       <div style={{ fontSize: 11, color: "#00000044", marginBottom: 4, paddingLeft: 8, borderLeft: "2px solid #00000012" }}>
                         {e.parentAlterName} への返信：{(e.parentContent || "").slice(0, 40)}{(e.parentContent || "").length > 40 ? "…" : ""}
@@ -2140,10 +3655,12 @@ function App() {
                       </div>
                     )}
                   </div>
-                  <button onClick={() => e.kind === "post" ? toggleBookmarkPost(e.postId) : toggleBookmarkReply(e.postId, e.replyId)} style={{
+                  <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 10, flexShrink: 0 }}>
+                  <button onClick={ev => { ev.stopPropagation(); e.kind === "talk" ? unbookmarkTalk(e.roomId, e.id) : e.kind === "post" ? toggleBookmarkPost(e.postId) : toggleBookmarkReply(e.postId, e.replyId); }} style={{
                     border: "none", background: "transparent", color: "#00000044",
-                    cursor: "pointer", fontSize: 11, alignSelf: "flex-start", flexShrink: 0,
+                    cursor: "pointer", fontSize: 11, flexShrink: 0, fontFamily: "inherit",
                   }}>解除</button>
+                  </div>
                 </div>
               );
             })}
@@ -2154,14 +3671,14 @@ function App() {
         {tab === "trash" && (
           <div style={{ padding: "8px 0" }}>
             <div style={{ fontSize: 11, color: "#00000055", padding: "4px 16px 12px", lineHeight: 1.6 }}>
-              削除した投稿は1日だけここに保存され、その後は自動的に完全に削除されます。
+              削除した投稿やトークは1日だけここに保存され、その後は自動的に完全に削除されます。
             </div>
-            {trash.length === 0 && (
+            {trash.length + talk.trash.length === 0 && (
               <div style={{ textAlign: "center", color: "#00000033", padding: "50px 20px", fontSize: 14 }}>
                 ごみ箱は空です。
               </div>
             )}
-            {trash.length > 0 && (
+            {trash.length + talk.trash.length > 0 && (
               <div style={{ textAlign: "right", padding: "0 16px 8px" }}>
                 <button onClick={emptyTrash} style={{
                   border: "1px solid #00000014", background: "transparent", color: "#00000066",
@@ -2208,6 +3725,7 @@ function App() {
                       })}
                     </div>
                   )}
+                  <TalkTrash store={talkStore} alters={alters} fmtExpire={fmtExpire} />
                   {postEntries.map((entry, ti) => {
                     const tp = entry.post;
                     const alter = alters.find(a => a.id === tp.alterId) || { name: tp.alterName, color: tp.alterColor, emoji: tp.alterEmoji };
@@ -2272,7 +3790,7 @@ function App() {
                 )}
 
                 <div style={{ fontSize: 12, color: "#00000066", margin: "10px 0 14px", textAlign: "center" }}>
-                  {statsYear}年の投稿数（全{yearTotal}件）
+                  {statsYear}年の記録数（全{yearTotal}件）
                 </div>
 
                 {/* Bar chart */}
@@ -2317,7 +3835,7 @@ function App() {
                 )}
 
                 <div style={{ fontSize: 12, color: "#00000066", margin: "10px 0 14px", textAlign: "center" }}>
-                  日別の投稿数（全{dailyTotal}件）
+                  日別の記録数（全{dailyTotal}件）
                 </div>
 
                 {/* Daily bar chart */}
@@ -2347,7 +3865,7 @@ function App() {
             members: memberCounts.length > 0 ? (
               <div style={{ border: "1px solid #00000010", borderRadius: 12, padding: "14px 12px" }}>
                 <div style={{ fontSize: 12, color: "#00000066", marginBottom: 14, textAlign: "center" }}>
-                  メンバー別の投稿割合（全{memberTotal}件）
+                  メンバー別の記録の割合（全{memberTotal}件）
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   {memberCounts.map(({ alter: a, count }, mi) => (
@@ -2376,7 +3894,7 @@ function App() {
               return (
                 <div style={{ border: "1px solid #00000010", borderRadius: 12, padding: "14px 12px" }}>
                   <div style={{ fontSize: 12, color: "#00000066", marginBottom: 14, textAlign: "center" }}>
-                    時間帯別の投稿傾向（全{total}件）
+                    時間帯別の記録の傾向（全{total}件）
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                     {SHORT_TIME_LABELS.map((l, i) => {
@@ -2404,7 +3922,7 @@ function App() {
               return (
                 <div style={{ border: "1px solid #00000010", borderRadius: 12, padding: "14px 12px" }}>
                   <div style={{ fontSize: 12, color: "#00000066", marginBottom: 14, textAlign: "center" }}>
-                    曜日別の投稿傾向（全{wTotal}件）
+                    曜日別の記録の傾向（全{wTotal}件）
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                     {WD_LABELS.map((l, i) => {
@@ -2518,7 +4036,7 @@ function App() {
                     </div>
                     {confirmDeleteAlterId === a.id && (
                     <div style={{ padding: "12px", borderRadius: 12, background: "#f2f2f2", border: "1px solid #00000010" }}>
-                      <div style={{ fontSize: 12, color: "#00000077", marginBottom: 10, lineHeight: 1.6 }}>このメンバーを削除します。投稿をどうしますか？</div>
+                      <div style={{ fontSize: 12, color: "#00000077", marginBottom: 10, lineHeight: 1.6 }}>このメンバーを削除します。投稿をどうしますか？（トークの発言はどちらの場合も残ります）</div>
                       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                         <button onClick={() => { deleteAlter(a.id, true); setConfirmDeleteAlterId(null); }} style={{ padding: "9px", borderRadius: 10, border: "1px solid #00000014", background: "#ffffff", color: "#2d2a3a", fontSize: 12, cursor: "pointer", fontFamily: "inherit" }}>削除して投稿は残す</button>
                         <button onClick={() => { deleteAlter(a.id, false); setConfirmDeleteAlterId(null); }} style={{ padding: "9px", borderRadius: 10, border: "none", background: "#cfced2", color: "#2d2a3a", fontSize: 12, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>投稿ごとごみ箱へ</button>
@@ -2530,6 +4048,17 @@ function App() {
                 )}
               </div>
             ))}
+          </div>
+        )}
+
+        {/* Settings */}
+        {tab === "settings" && (
+          <div style={{ padding: "16px" }}>
+            <div style={{ marginBottom: 6, fontSize: 13, fontWeight: 700, color: "#2d2a3a" }}>メニューの項目</div>
+            <div style={{ fontSize: 12, color: "#00000066", marginBottom: 10, lineHeight: 1.7 }}>
+              右上のメニューに出す項目と並び順を変えられます。チェックを外した項目は隠れますが、データは消えません。
+            </div>
+            <OrderList name="メニューの項目" items={MENU_ITEMS} value={menu} onChange={setMenu} defaults={DEFAULT_MENU} locked="settings" />
           </div>
         )}
 
@@ -2558,7 +4087,7 @@ function App() {
             <div style={{ marginTop: 28, paddingTop: 18, borderTop: "1px solid #00000010" }}>
               <div style={{ marginBottom: 6, fontSize: 13, fontWeight: 700, color: "#2d2a3a" }}>すべてのデータを消去</div>
               <div style={{ fontSize: 12, color: "#00000066", marginBottom: 10, lineHeight: 1.7 }}>
-                バージョンの更新がうまく反映されない場合などに、リセット用としてお使いください。投稿・メンバー情報がすべて削除され、元に戻せません。実行前に上の「ファイルとして保存」をしておくと安心です。
+                バージョンの更新がうまく反映されない場合などに、リセット用としてお使いください。投稿・トーク・メンバー情報がすべて削除され、元に戻せません。実行前に上の「ファイルとして保存」をしておくと安心です。
               </div>
               {confirmClearAll ? (
                 <div style={{ border: "1px solid #e0a0a0", borderRadius: 12, padding: "12px 14px" }}>
@@ -2593,6 +4122,7 @@ function App() {
               <div style={{ fontSize: 12, color: "#00000066", lineHeight: 1.9 }}>
                 テキストのみの投稿：1万件で約2〜5MB程度<br />
                 画像つきの投稿：1,000枚で約30〜80MB程度<br />
+                ※動画は容量が大きいため、対応していません。<br />
                 いずれも端末の空き容量の範囲で保存できます。
               </div>
             </div>
