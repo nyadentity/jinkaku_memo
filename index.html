@@ -45,14 +45,15 @@ const { useState, useEffect, useRef } = React;
 
 const STORAGE_KEY = "jinkaku-sns-v1"; // legacy localStorage key (for migration)
 const DRAFT_KEY = "jinkaku-sns-draft"; // localStorage key for in-progress compose + active member
-const APP_VERSION = "3.2"; // user-facing version, shown under 概要; bump on each update
+const APP_VERSION = "3.4"; // user-facing version, shown under 概要; bump on each update
 const LAST_BACKUP_KEY = "jinkaku-sns-last-backup"; // localStorage: timestamp of last file export
 const BACKUP_REMIND_DAYS = 7; // remind to export a backup after this many days
 const PALETTE = ["#a89ce0","#8fbce8","#7fd1bf","#f3a8b8","#f5cf8f","#f3b0d4","#8fd6de","#b3d98f","#f5c19a","#cfa8e0"];
 const DEFAULT_STATS_ORDER = ["yearly", "monthly", "members", "timeofday", "weekday"];
 
-const MENU_ITEMS = [["timeline", "タイムライン"], ["talk", "トーク"], ["members", "メンバー"], ["search", "検索"], ["stats", "統計"], ["bookmarks", "ブックマーク"], ["trash", "ごみ箱"], ["settings", "設定"], ["data", "バックアップ/概要"]];
-const DEFAULT_MENU = { order: MENU_ITEMS.map(([k]) => k), hidden: [] };
+const MENU_ITEMS = [["timeline", "タイムライン"], ["members", "メンバー"], ["talk", "トーク"], ["search", "検索"], ["stats", "統計"], ["bookmarks", "ブックマーク"], ["trash", "ごみ箱"], ["settings", "設定"], ["data", "バックアップ/概要"]];
+const DEFAULT_MENU = { v: 2, order: MENU_ITEMS.map(([k]) => k), hidden: [] };
+const OLD_MENU_ORDER = "timeline,talk,members,search,stats,bookmarks,trash,settings,data"; // v3.2までの初期順
 
 // 保存された並びから知らない項目を除き、足りない項目を補う。locked は隠せない項目
 function normalizeOrder(saved, defaults, locked) {
@@ -63,7 +64,11 @@ function normalizeOrder(saved, defaults, locked) {
   return { order, hidden };
 }
 // 「設定」は隠せない（戻せなくなるため）
-const normalizeMenu = m => normalizeOrder(m, DEFAULT_MENU, "settings");
+function normalizeMenu(m) {
+  const n = normalizeOrder(m, DEFAULT_MENU, "settings");
+  const untouched = !(m && m.v) && n.order.join() === OLD_MENU_ORDER;
+  return { v: 2, order: untouched ? DEFAULT_MENU.order : n.order, hidden: n.hidden };
+}
 
 const IDB_NAME = "jinkaku-sns-db";
 const IDB_STORE = "state";
@@ -748,7 +753,7 @@ function TalkSheet({ title, onClose, children }) {
   );
 }
 
-function TalkConfirmDelete({ onDelete, onClose }) {
+function ConfirmDelete({ onDelete, onClose }) {
   return (
     <div onClick={onClose} style={{
       position: "fixed", inset: 0, background: "#00000066", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 24,
@@ -1057,7 +1062,7 @@ function TalkRoomSheet({ room, isNew, alters, onSave, onDelete, onClose }) {
           style={{ ...tkBtnMain, opacity: members.length ? 1 : 0.4 }}>{isNew ? "作成" : "保存"}</button>
         <button onClick={onClose} style={tkBtn}>キャンセル</button>
       </div>
-      {confirming && <TalkConfirmDelete onDelete={onDelete} onClose={() => setConfirming(false)} />}
+      {confirming && <ConfirmDelete onDelete={onDelete} onClose={() => setConfirming(false)} />}
     </TalkSheet>
   );
 }
@@ -1395,7 +1400,7 @@ function TalkMessageMenu({ title, rect, right, box, items, onClose }) {
 }
 
 // ---- ルーム画面 ----
-function TalkRoom({ room, msgs, alters, byId, jump, setTalk, onBack, onSettings, onSearch }) {
+function TalkRoom({ room, msgs, alters, byId, jump, setTalk, onBack, onSettings }) {
   const box = useViewportBox();
   const rootRef = useRef(null);
   useTouchLock(rootRef);
@@ -1547,7 +1552,6 @@ function TalkRoom({ room, msgs, alters, byId, jump, setTalk, onBack, onSettings,
             <div onClick={() => setMenu(false)} style={{ position: "fixed", inset: 0 }} />
             <div style={{ position: "absolute", top: "calc(100% - 6px)", right: 20, background: "#ffffff", borderRadius: 12, border: "1px solid #00000012", boxShadow: "0 8px 24px #00000022", overflow: "hidden", minWidth: 170 }}>
               <button style={menuRow} onClick={() => { setMenu(false); onSettings(); }}>トークの設定</button>
-              <button style={menuRow} onClick={() => { setMenu(false); onSearch(); }}>このトークを検索</button>
               <button style={menuRow} onClick={() => { setMenu(false); setRange(null); setExporting(true); }}>書き出し</button>
             </div>
           </React.Fragment>
@@ -1607,7 +1611,7 @@ function TalkRoom({ room, msgs, alters, byId, jump, setTalk, onBack, onSettings,
           speakers={speakers.some(a => a.id === editMsg.alterId) ? speakers : [{ ...talkWho(byId, editMsg.alterId), id: editMsg.alterId }, ...speakers]}
           onSave={saveEdit} onDelete={() => setDeleteId(editId)} onClose={() => setEditId(null)} />
       )}
-      {deleteId && <TalkConfirmDelete onDelete={() => remove(deleteId)} onClose={() => setDeleteId(null)} />}
+      {deleteId && <ConfirmDelete onDelete={() => remove(deleteId)} onClose={() => setDeleteId(null)} />}
       {exporting && (
         <TalkExportSheet room={room} title={title} msgs={msgs} range={range} byId={byId}
           onPickRange={() => { setExporting(false); setMode({ type: "pick", a: null }); }} onClearRange={() => setRange(null)} onClose={() => { setExporting(false); setRange(null); }} />
@@ -1666,7 +1670,7 @@ function TalkTab({ store, alters, byId, onOpen, onSheet }) {
 }
 
 // ---- ルーム画面と設定。どのタブの上にも重ねて開ける（閉じると元の場所に戻る） ----
-function TalkLayer({ store, alters, byId, open, setOpen, sheet, setSheet, onSearch }) {
+function TalkLayer({ store, alters, byId, open, setOpen, sheet, setSheet }) {
   const { talk, setTalk } = store;
   const room = open && talk.rooms.find(r => r.id === open.id);
   function saveRoom(r) {
@@ -1692,7 +1696,7 @@ function TalkLayer({ store, alters, byId, open, setOpen, sheet, setSheet, onSear
     <React.Fragment>
       {room && (
         <TalkRoom key={"room-" + room.id} room={room} msgs={talk.msgs[room.id] || []} alters={alters} byId={byId} jump={open.msgId ? open : null} setTalk={setTalk}
-          onBack={() => setOpen(null)} onSettings={() => setSheet({ room })} onSearch={() => { setOpen(null); onSearch(room.id); }} />
+          onBack={() => setOpen(null)} onSettings={() => setSheet({ room })} />
       )}
       {sheet && <TalkRoomSheet key={"sheet-" + sheet.room.id} room={sheet.room} isNew={sheet.isNew} alters={alters} onSave={saveRoom} onDelete={() => deleteRoom(sheet.room.id)} onClose={() => setSheet(null)} />}
     </React.Fragment>
@@ -1809,6 +1813,8 @@ function App() {
   const [votePicker, setVotePicker] = useState(null); // { postId, optionId }
   const [tab, setTab] = useState("timeline"); // timeline | members | data
   const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmDeleteReply, setConfirmDeleteReply] = useState(null); // { postId, replyId } 削除を確認中の返信
+  const [confirmDeletePostId, setConfirmDeletePostId] = useState(null); // 削除を確認中の投稿・交代の記録
   const [menu, setMenu] = useState(DEFAULT_MENU); // { order, hidden }
   const [addForm, setAddForm] = useState({ name: "", emoji: "", color: "#c4b5fd", bio: "" });
   const [showAdd, setShowAdd] = useState(false);
@@ -1856,7 +1862,6 @@ function App() {
   const [talkOpen, setTalkOpen] = useState(null);   // { id, msgId? } 開いているルーム
   const [talkSheet, setTalkSheet] = useState(null); // { room, isNew? } 作成・設定
   const [talkOnly, setTalkOnly] = useState(false);
-  const [searchRoom, setSearchRoom] = useState(null);
   const [tagFilterExpanded, setTagFilterExpanded] = useState(false);
   const [resultLimit, setResultLimit] = useState(100);
   useNoAutoZoom(tab === "talk" || !!talkOpen || !!talkSheet);
@@ -1881,7 +1886,7 @@ function App() {
       });
     });
   }, [needTalkEntries, talk.rooms, talk.msgs, talkById]);
-  useEffect(() => setResultLimit(100), [searchQuery, selectedTag, selectedMember, selectedDate, imageOnly, switchOnly, pollOnly, talkOnly, searchRoom, tab]);
+  useEffect(() => setResultLimit(100), [searchQuery, selectedTag, selectedMember, selectedDate, imageOnly, switchOnly, pollOnly, talkOnly, tab]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2017,8 +2022,6 @@ function App() {
 
   // 投稿とトークを合わせた一覧（統計では両方を「記録」と数える。メンバー一覧の件数は投稿のみ）
   const searchEntries = talkEntries.length ? [...allEntries, ...talkEntries].sort((a, b) => b.ts - a.ts) : allEntries;
-  const searchRoomObj = searchRoom && talk.rooms.find(r => r.id === searchRoom);
-  const searchRoomName = searchRoomObj ? talkRoomName(searchRoomObj, talkById) : null;
   const openTalk = (id, msgId) => setTalkOpen({ id, msgId });
 
   const bookmarkedEntries = searchEntries.filter(e => e.bookmarked);
@@ -2034,7 +2037,6 @@ function App() {
   const q = searchQuery.trim().toLowerCase();
   const filteredPosts = tab !== "search" ? [] : searchEntries.filter(e => {
     if (talkOnly && e.kind !== "talk") return false;
-    if (searchRoomName && e.roomId !== searchRoom) return false;
     if (selectedTag && !(e.tags || []).includes(selectedTag)) return false;
     if (selectedMember && e.alterId !== selectedMember) return false;
     if (selectedDate && dateKey(e.ts) !== selectedDate) return false;
@@ -2052,7 +2054,7 @@ function App() {
     return true;
   });
 
-  const hasActiveFilter = !!(q || selectedTag || selectedMember || selectedDate || imageOnly || switchOnly || pollOnly || talkOnly || searchRoomName);
+  const hasActiveFilter = !!(q || selectedTag || selectedMember || selectedDate || imageOnly || switchOnly || pollOnly || talkOnly);
 
   // Year options for the calendar selector: span post years + current + a small margin
   const nowYear = new Date().getFullYear();
@@ -2280,8 +2282,8 @@ function App() {
     setTrash(prev => prev.filter(t => !(t.post && t.post.id === postId)));
   }
 
-  function deleteFromTrashPermanently(postId) {
-    setTrash(prev => prev.filter(t => !(t.post && t.post.id === postId)));
+  function deleteFromTrashPermanently(postId) { // 戻す先がなくなるので、その投稿への返信も一緒に消す
+    setTrash(prev => prev.filter(t => !(t.post && t.post.id === postId) && !(t.type === "reply" && t.postId === postId)));
   }
 
   function deleteMemberFromTrashPermanently(memberId) {
@@ -2344,15 +2346,6 @@ function App() {
     setTalk(t => ({ ...t, msgs: { ...t.msgs, [roomId]: t.msgs[roomId].map(m => m.id === msgId ? { ...m, bookmarked: false } : m) } }));
   }
 
-  // 「このトークを検索」：条件をいったん消して、そのトークだけに絞る
-  function searchInTalk(roomId) {
-    setSearchQuery(""); setSelectedTag(null); setSelectedMember(null); setSelectedDate(null);
-    setImageOnly(false); setSwitchOnly(false); setPollOnly(false);
-    setTalkOnly(true); setSearchRoom(roomId);
-    setTab("search");
-    window.scrollTo(0, 0);
-  }
-
   function startEditPost(p) {
     setEditingPostId(p.id);
     setEditPostDraft(p.content);
@@ -2405,7 +2398,24 @@ function App() {
     setReplyingTo(null);
   }
 
+  function replyTrashEntry(p, reply, deletedAt) {
+    return { type: "reply", postId: p.id, reply, parentName: p.alterName, parentAlterId: p.alterId, parentContent: (p.content || "").slice(0, 60), deletedAt };
+  }
+
+  function restoreReplyFromTrash(entry) {
+    if (!posts.some(p => p.id === entry.postId)) return;
+    setPosts(prev => prev.map(p => {
+      if (p.id !== entry.postId || (p.replies || []).some(r => r.id === entry.reply.id)) return p;
+      return { ...p, replies: [...(p.replies || []), entry.reply].sort((a, b) => a.ts - b.ts) };
+    }));
+    setTrash(prev => prev.filter(t => t !== entry));
+  }
+
   function deleteReply(postId, replyId) {
+    const parent = posts.find(p => p.id === postId);
+    const reply = parent && (parent.replies || []).find(r => r.id === replyId);
+    if (!reply) return;
+    setTrash(t => [replyTrashEntry(parent, reply, Date.now()), ...t]);
     setPosts(prev => prev.map(p => p.id === postId ? { ...p, replies: (p.replies || []).filter(r => r.id !== replyId) } : p));
   }
 
@@ -2458,7 +2468,10 @@ function App() {
     }
     if (!keepPosts) {
       // Move the member's own posts to trash (whole posts), and strip their replies from others
-      const toTrash = posts.filter(p => p.alterId === alterId).map(p => ({ post: p, deletedAt: now }));
+      const toTrash = [
+        ...posts.filter(p => p.alterId === alterId).map(p => ({ post: p, deletedAt: now })),
+        ...posts.filter(p => p.alterId !== alterId).flatMap(p => (p.replies || []).filter(r => r.alterId === alterId).map(r => replyTrashEntry(p, r, now))),
+      ];
       if (target || toTrash.length > 0) {
         setTrash(t => [
           ...(target ? [{ type: "member", member: target, deletedAt: now }] : []),
@@ -2594,21 +2607,21 @@ function App() {
       <React.Fragment>
         {/* Preview */}
         <div style={{
-          padding: 14, borderRadius: 14, marginBottom: 14,
+          padding: "10px 12px", borderRadius: 12, marginBottom: 14,
           background: `${form.color}0f`, border: `1px solid ${form.color}33`,
           display: "flex", alignItems: "center", gap: 12,
         }}>
           {form.image ? (
             <img src={form.image} alt="" style={{
-              width: 46, height: 46, borderRadius: "50%", objectFit: "cover",
+              width: 36, height: 36, borderRadius: "50%", objectFit: "cover",
             }} />
           ) : (
             <div style={{
-              width: 46, height: 46, borderRadius: "50%",
+              width: 36, height: 36, borderRadius: "50%",
               background: `${form.color}33`,
               border: `2px solid ${form.color}88`,
               display: "flex", alignItems: "center", justifyContent: "center",
-              fontSize: 22,
+              fontSize: 16,
               color: form.color, fontWeight: 700,
             }}>{form.emoji}</div>
           )}
@@ -2632,25 +2645,16 @@ function App() {
           <div style={{ fontSize: 12, color: "#00000066", marginBottom: 6 }}>アイコン画像（任意）</div>
           {form.image ? (
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <img src={form.image} alt="" style={{ width: 44, height: 44, borderRadius: "50%", objectFit: "cover", border: "1px solid #00000018" }} />
-              <label style={{
-                padding: "6px 12px", borderRadius: 14, border: "1px solid #00000018",
-                background: "#ffffff", color: "#00000099", fontSize: 12, cursor: "pointer", fontFamily: "inherit",
-              }}>
+              <img src={form.image} alt="" style={{ width: 36, height: 36, borderRadius: "50%", objectFit: "cover", border: "1px solid #00000018" }} />
+              <label style={tkBtn}>
                 画像を変更
                 <input type="file" accept="image/*" style={{ display: "none" }}
                   onChange={e => { openIconCropper(e.target.files[0], (img, avg) => setForm(f => ({ ...f, image: img, imageColor: avg }))); e.target.value = ""; }} />
               </label>
-              <button type="button" onClick={() => setForm(f => ({ ...f, image: null, imageColor: null }))} style={{
-                padding: "6px 12px", borderRadius: 14, border: "1px solid #00000018",
-                background: "#00000008", color: "#00000066", fontSize: 12, cursor: "pointer", fontFamily: "inherit",
-              }}>削除</button>
+              <button type="button" onClick={() => setForm(f => ({ ...f, image: null, imageColor: null }))} style={tkBtn}>削除</button>
             </div>
           ) : (
-            <label style={{
-              display: "inline-block", padding: "8px 16px", borderRadius: 16, border: "1px solid #00000018",
-              background: "#ffffff", color: "#00000099", fontSize: 13, cursor: "pointer", fontFamily: "inherit",
-            }}>
+            <label style={{ ...tkBtn, display: "inline-block" }}>
               画像を選択
               <input type="file" accept="image/*" style={{ display: "none" }}
                 onChange={e => { openIconCropper(e.target.files[0], (img, avg) => setForm(f => ({ ...f, image: img, imageColor: avg }))); e.target.value = ""; }} />
@@ -2661,20 +2665,16 @@ function App() {
         <div style={{ marginBottom: 14, opacity: form.image ? 0.4 : 1 }}>
           <div style={{ fontSize: 12, color: "#00000066", marginBottom: 6 }}>アイコン（絵文字・文字を自由入力）{form.image && "／画像が優先されます"}</div>
           <input value={form.emoji} onChange={e => setForm(f => ({ ...f, emoji: e.target.value.slice(0, 4) }))}
-            style={{ ...inputStyle, fontSize: 18 }} />
+            style={inputStyle} />
         </div>
 
         <div style={{ marginBottom: 18 }}>
           <div style={{ fontSize: 12, color: "#00000066", marginBottom: 8 }}>イメージカラー</div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
             <div style={{ position: "relative", display: "inline-flex" }}>
-              <button type="button" style={{
-                padding: "8px 16px", borderRadius: 16, border: "1px solid #00000018",
-                background: "#ffffff", color: "#00000099", fontSize: 13, cursor: "pointer", fontFamily: "inherit",
-                display: "flex", alignItems: "center", gap: 8,
-              }}>
+              <button type="button" style={{ ...tkBtn, display: "flex", alignItems: "center", gap: 7 }}>
                 <span style={{
-                  width: 18, height: 18, borderRadius: "50%", background: form.color,
+                  width: 14, height: 14, borderRadius: "50%", background: form.color,
                   border: "1px solid #00000018", display: "inline-block",
                 }} />
                 カラーを選択
@@ -2697,7 +2697,21 @@ function App() {
           onDone={(img, avg) => { if (cropCb) cropCb(img, avg); closeCropper(); }}
         />
       )}
-      <TalkLayer store={talkStore} alters={alters} byId={talkById} open={talkOpen} setOpen={setTalkOpen} sheet={talkSheet} setSheet={setTalkSheet} onSearch={searchInTalk} />
+      <TalkLayer store={talkStore} alters={alters} byId={talkById} open={talkOpen} setOpen={setTalkOpen} sheet={talkSheet} setSheet={setTalkSheet} />
+      {confirmDeleteReply && (
+        <ConfirmDelete onClose={() => setConfirmDeleteReply(null)} onDelete={() => {
+          deleteReply(confirmDeleteReply.postId, confirmDeleteReply.replyId);
+          setConfirmDeleteReply(null);
+        }} />
+      )}
+      {confirmDeletePostId && (
+        <ConfirmDelete onClose={() => setConfirmDeletePostId(null)} onDelete={() => {
+          if (editingPostId === confirmDeletePostId) cancelEditPost();
+          if (editingSwitchId === confirmDeletePostId) { setEditingSwitchId(null); setSwitchTsDraft(""); }
+          deletePost(confirmDeletePostId);
+          setConfirmDeletePostId(null);
+        }} />
+      )}
       {votePicker && (
         <div onClick={() => setVotePicker(null)} style={{
           position: "fixed", inset: 0, background: "#00000066", zIndex: 1000,
@@ -2827,17 +2841,9 @@ function App() {
         <div style={{ padding: "16px", borderBottom: "1px solid #00000008", background: "#00000004" }}>
           <div style={{ fontSize: 13, fontWeight: 700, color: "#2d2a3a", marginBottom: 14 }}>新しいメンバーを追加</div>
           {renderFormFields(addForm, setAddForm)}
-          <div style={{ display: "flex", gap: 10 }}>
-            <button onClick={addAlter} disabled={!addForm.name.trim()} style={{
-              flex: 1, padding: "11px", borderRadius: 10, border: "1px solid #00000012",
-              background: "#00000006",
-              color: addForm.name.trim() ? "#00000059" : "#00000033",
-              fontWeight: 700, fontSize: 14, cursor: addForm.name.trim() ? "pointer" : "default", fontFamily: "inherit",
-            }}>追加</button>
-            <button onClick={() => setShowAdd(false)} style={{
-              flex: 1, padding: "11px", borderRadius: 12, border: "1px solid #00000014",
-              background: "transparent", color: "#00000077", fontWeight: 600, fontSize: 14, cursor: "pointer", fontFamily: "inherit",
-            }}>キャンセル</button>
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <button onClick={addAlter} disabled={!addForm.name.trim()} style={{ ...tkBtnMain, opacity: addForm.name.trim() ? 1 : 0.4 }}>追加</button>
+            <button onClick={() => setShowAdd(false)} style={tkBtn}>キャンセル</button>
           </div>
         </div>
       )}
@@ -2999,7 +3005,7 @@ function App() {
                           fontSize: 12, border: "1px solid #00000018", borderRadius: 8, padding: "4px 8px",
                           color: "#2d2a3a", fontFamily: "inherit", background: "#ffffff",
                         }} />
-                        <button onClick={() => { setEditingSwitchId(null); setSwitchTsDraft(""); deletePost(p.id); }} style={{
+                        <button onClick={() => setConfirmDeletePostId(p.id)} style={{
                           fontSize: 12, padding: "5px 12px", borderRadius: 10, border: "1px solid #00000014",
                           background: "transparent", color: "#00000066", cursor: "pointer", fontFamily: "inherit",
                         }}>削除</button>
@@ -3161,7 +3167,7 @@ function App() {
                               onChange={e => { handleImageFile(e.target.files[0], setEditPostImage); e.target.value = ""; }} />
                           </label>
                           <div style={{ display: "flex", gap: 8 }}>
-                            <button onClick={() => { cancelEditPost(); deletePost(p.id); }} style={{
+                            <button onClick={() => setConfirmDeletePostId(p.id)} style={{
                               padding: "6px 14px", borderRadius: 16, border: "1px solid #00000014",
                               background: "transparent", color: "#00000066", fontSize: 12, cursor: "pointer", fontFamily: "inherit",
                             }}>削除</button>
@@ -3253,7 +3259,7 @@ function App() {
                                               background: "transparent", color: "#2d2a3a",
                                               padding: "10px 14px", fontSize: 13, cursor: "pointer", fontFamily: "inherit",
                                             }}>編集</button>
-                                            <button onClick={() => { setReplyMenuOpenKey(null); deleteReply(p.id, r.id); }} style={{
+                                            <button onClick={() => { setReplyMenuOpenKey(null); setConfirmDeleteReply({ postId: p.id, replyId: r.id }); }} style={{
                                               display: "block", width: "100%", textAlign: "left", border: "none",
                                               background: "transparent", color: "#2d2a3a",
                                               padding: "10px 14px", fontSize: 13, cursor: "pointer", fontFamily: "inherit",
@@ -3351,7 +3357,7 @@ function App() {
             <input
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              placeholder="キーワードで検索（本文・タグ・名前・トーク名）"
+              placeholder="キーワードで検索（本文・タグ・名前）"
               style={{
                 width: "100%", background: "#00000006", border: "1px solid #00000012",
                 borderRadius: 10, padding: "10px 12px", color: "#2d2a3a",
@@ -3537,9 +3543,9 @@ function App() {
                 {switchOnly && <span style={{ background: "#00000008", borderRadius: 12, padding: "3px 10px" }}>交代</span>}
                 {imageOnly && <span style={{ background: "#00000008", borderRadius: 12, padding: "3px 10px" }}>画像つき</span>}
                 {pollOnly && <span style={{ background: "#00000008", borderRadius: 12, padding: "3px 10px" }}>アンケート</span>}
-                {(talkOnly || searchRoomName) && <span style={{ background: "#00000008", borderRadius: 12, padding: "3px 10px" }}>トーク{searchRoomName ? `：${searchRoomName}` : ""}</span>}
+                {talkOnly && <span style={{ background: "#00000008", borderRadius: 12, padding: "3px 10px" }}>トーク</span>}
                 {selectedDate && <span style={{ background: "#00000008", borderRadius: 12, padding: "3px 10px" }}>{formatDateLabel(selectedDate)}</span>}
-                <button onClick={() => { setSearchQuery(""); setSelectedTag(null); setSelectedMember(null); setSelectedDate(null); setImageOnly(false); setSwitchOnly(false); setPollOnly(false); setTalkOnly(false); setSearchRoom(null); }} style={{
+                <button onClick={() => { setSearchQuery(""); setSelectedTag(null); setSelectedMember(null); setSelectedDate(null); setImageOnly(false); setSwitchOnly(false); setPollOnly(false); setTalkOnly(false); }} style={{
                   border: "none", background: "transparent", color: "#00000077", fontSize: 12, cursor: "pointer", textDecoration: "underline",
                 }}>クリア</button>
               </div>
@@ -3727,6 +3733,40 @@ function App() {
                   )}
                   <TalkTrash store={talkStore} alters={alters} fmtExpire={fmtExpire} />
                   {postEntries.map((entry, ti) => {
+                    if (entry.type === "reply") {
+                      const r = entry.reply;
+                      const ra = alters.find(a => a.id === r.alterId) || { name: r.alterName, color: r.alterColor, emoji: r.alterEmoji };
+                      const pa = alters.find(a => a.id === entry.parentAlterId) || { name: entry.parentName };
+                      const gone = !posts.some(p => p.id === entry.postId);
+                      return (
+                        <div key={`r-${r.id}-${ti}`} style={{ padding: "12px 16px", borderBottom: "1px solid #00000006", display: "flex", gap: 12 }}>
+                          <Avatar alter={ra} size={36} />
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap", marginBottom: 4 }}>
+                              <span style={{ fontWeight: 700, color: ra.color, fontSize: 13 }}>{ra.name}</span>
+                              <span style={{ fontSize: 11, color: "#00000033" }}>{formatDateLabel(dateKey(r.ts))} {formatTime(r.ts)}</span>
+                              <span style={{ fontSize: 11, color: "#00000066", background: "#00000006", borderRadius: 10, padding: "1px 8px" }}>返信</span>
+                            </div>
+                            <div style={{ fontSize: 11, color: "#00000044", marginBottom: 4, paddingLeft: 8, borderLeft: "2px solid #00000012" }}>
+                              {pa.name} への返信：{entry.parentContent.slice(0, 40)}{entry.parentContent.length > 40 ? "…" : ""}
+                            </div>
+                            <div style={{ fontSize: 13, lineHeight: 1.7, color: "#3a3548", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{r.content}</div>
+                            {gone && <div style={{ fontSize: 11, color: "#00000066", marginTop: 4 }}>先に元の投稿を復元してください</div>}
+                            <div style={{ fontSize: 10, color: "#00000033", marginTop: 6 }}>{fmtExpire(entry.deletedAt)}</div>
+                            <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                              <button onClick={() => restoreReplyFromTrash(entry)} disabled={gone} style={{
+                                fontSize: 12, padding: "5px 14px", borderRadius: 10, border: "1px solid #00000012", opacity: gone ? 0.4 : 1,
+                                background: "#00000006", color: "#00000059", fontWeight: 700, cursor: gone ? "default" : "pointer", fontFamily: "inherit",
+                              }}>復元</button>
+                              <button onClick={() => setTrash(prev => prev.filter(t => t !== entry))} style={{
+                                fontSize: 12, padding: "5px 14px", borderRadius: 12, border: "1px solid #00000014",
+                                background: "transparent", color: "#00000066", cursor: "pointer", fontFamily: "inherit",
+                              }}>完全に削除</button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }
                     const tp = entry.post;
                     const alter = alters.find(a => a.id === tp.alterId) || { name: tp.alterName, color: tp.alterColor, emoji: tp.alterEmoji };
                     return (
@@ -4014,7 +4054,7 @@ function App() {
                     <div style={{ fontSize: 11, color: "#00000033", marginTop: 4 }}>{allEntries.filter(e => e.alterId === a.id).length}件の投稿</div>
                   </div>
                   <div style={{ flexShrink: 0 }}>
-                    <button onClick={() => editingId === a.id ? cancelEdit() : startEdit(a)} style={{ padding: "5px 12px", borderRadius: 14, border: "1px solid #00000014", background: "transparent", color: "#00000077", fontSize: 12, cursor: "pointer" }}>{editingId === a.id ? "閉じる" : "編集"}</button>
+                    <button onClick={() => editingId === a.id ? cancelEdit() : startEdit(a)} style={{ ...tkBtn }}>{editingId === a.id ? "閉じる" : "編集"}</button>
                   </div>
                 </div>
                 {editingId === a.id && editForm && (
@@ -4024,23 +4064,23 @@ function App() {
                       <div style={{ marginBottom: 14 }}>
                         <div style={{ fontSize: 12, color: "#00000066", marginBottom: 8 }}>並び順</div>
                         <div style={{ display: "flex", gap: 8 }}>
-                          <button onClick={() => moveAlter(a.id, -1)} disabled={idx === 0} style={{ flex: 1, padding: "9px", borderRadius: 10, border: "1px solid #00000014", background: "#ffffff", color: idx === 0 ? "#00000022" : "#2d2a3a", fontSize: 12, cursor: idx === 0 ? "default" : "pointer", fontFamily: "inherit" }}>▲ 上へ</button>
-                          <button onClick={() => moveAlter(a.id, 1)} disabled={idx === alters.length - 1} style={{ flex: 1, padding: "9px", borderRadius: 10, border: "1px solid #00000014", background: "#ffffff", color: idx === alters.length - 1 ? "#00000022" : "#2d2a3a", fontSize: 12, cursor: idx === alters.length - 1 ? "default" : "pointer", fontFamily: "inherit" }}>▼ 下へ</button>
+                          <button onClick={() => moveAlter(a.id, -1)} disabled={idx === 0} style={{ ...tkBtn, color: idx === 0 ? "#00000022" : "#00000077" }}>▲ 上へ</button>
+                          <button onClick={() => moveAlter(a.id, 1)} disabled={idx === alters.length - 1} style={{ ...tkBtn, color: idx === alters.length - 1 ? "#00000022" : "#00000077" }}>▼ 下へ</button>
                         </div>
                       </div>
                     )}
-                    <div style={{ display: "flex", gap: 10, marginBottom: 12 }}>
-                      <button onClick={saveEdit} style={{ flex: 1, padding: "10px", borderRadius: 12, border: "none", background: "#e6e6e6", color: "#2d2a3a", fontWeight: 700, fontSize: 13, cursor: "pointer", fontFamily: "inherit" }}>保存</button>
-                      <button onClick={() => setConfirmDeleteAlterId(prev => prev === a.id ? null : a.id)} style={{ flex: 1, padding: "10px", borderRadius: 12, border: "1px solid #00000014", background: "transparent", color: "#00000077", fontWeight: 600, fontSize: 13, cursor: "pointer", fontFamily: "inherit" }}>削除</button>
-                      <button onClick={cancelEdit} style={{ flex: 1, padding: "10px", borderRadius: 12, border: "1px solid #00000014", background: "transparent", color: "#00000077", fontWeight: 600, fontSize: 13, cursor: "pointer", fontFamily: "inherit" }}>キャンセル</button>
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginBottom: 12 }}>
+                      <button onClick={() => setConfirmDeleteAlterId(prev => prev === a.id ? null : a.id)} style={tkBtn}>削除</button>
+                      <button onClick={saveEdit} style={tkBtnMain}>保存</button>
+                      <button onClick={cancelEdit} style={tkBtn}>キャンセル</button>
                     </div>
                     {confirmDeleteAlterId === a.id && (
                     <div style={{ padding: "12px", borderRadius: 12, background: "#f2f2f2", border: "1px solid #00000010" }}>
                       <div style={{ fontSize: 12, color: "#00000077", marginBottom: 10, lineHeight: 1.6 }}>このメンバーを削除します。投稿をどうしますか？（トークの発言はどちらの場合も残ります）</div>
                       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                        <button onClick={() => { deleteAlter(a.id, true); setConfirmDeleteAlterId(null); }} style={{ padding: "9px", borderRadius: 10, border: "1px solid #00000014", background: "#ffffff", color: "#2d2a3a", fontSize: 12, cursor: "pointer", fontFamily: "inherit" }}>削除して投稿は残す</button>
-                        <button onClick={() => { deleteAlter(a.id, false); setConfirmDeleteAlterId(null); }} style={{ padding: "9px", borderRadius: 10, border: "none", background: "#cfced2", color: "#2d2a3a", fontSize: 12, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>投稿ごとごみ箱へ</button>
-                        <button onClick={() => setConfirmDeleteAlterId(null)} style={{ padding: "9px", borderRadius: 10, border: "1px solid #00000014", background: "transparent", color: "#00000066", fontSize: 12, cursor: "pointer", fontFamily: "inherit" }}>やめる</button>
+                        <button onClick={() => { deleteAlter(a.id, true); setConfirmDeleteAlterId(null); }} style={{ ...tkBtn, background: "#ffffff" }}>削除して投稿は残す</button>
+                        <button onClick={() => { deleteAlter(a.id, false); setConfirmDeleteAlterId(null); }} style={tkBtnMain}>投稿ごとごみ箱へ</button>
+                        <button onClick={() => setConfirmDeleteAlterId(null)} style={tkBtn}>やめる</button>
                       </div>
                     </div>
                     )}
