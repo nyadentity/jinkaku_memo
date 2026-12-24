@@ -45,7 +45,7 @@ const { useState, useEffect, useRef } = React;
 
 const STORAGE_KEY = "jinkaku-sns-v1"; // legacy localStorage key (for migration)
 const DRAFT_KEY = "jinkaku-sns-draft"; // localStorage key for in-progress compose + active member
-const APP_VERSION = "3.4"; // user-facing version, shown under 概要; bump on each update
+const APP_VERSION = "3.5"; // user-facing version, shown under 概要; bump on each update
 const LAST_BACKUP_KEY = "jinkaku-sns-last-backup"; // localStorage: timestamp of last file export
 const BACKUP_REMIND_DAYS = 7; // remind to export a backup after this many days
 const PALETTE = ["#a89ce0","#8fbce8","#7fd1bf","#f3a8b8","#f5cf8f","#f3b0d4","#8fd6de","#b3d98f","#f5c19a","#cfa8e0"];
@@ -73,58 +73,35 @@ function normalizeMenu(m) {
 const IDB_NAME = "jinkaku-sns-db";
 const IDB_STORE = "state";
 const IDB_KEY = "main";
+const MAIN_REV_KEY = "main:rev"; // 保存のたびに増える番号。ほかのタブが保存したかどうかの判定に使う
+const TALK_REV_KEY = "talk:rev";
 
 let _dbPromise = null;
+let _db = null; // 開いてある接続。あればすぐ書き込みを始められる
+function dropDB() {
+  if (_db) { try { _db.close(); } catch {} }
+  _db = null;
+  _dbPromise = null;
+}
 function openDB() {
   if (_dbPromise) return _dbPromise;
-  _dbPromise = new Promise((resolve, reject) => {
-    try {
-      const req = indexedDB.open(IDB_NAME, 1);
-      req.onupgradeneeded = () => {
-        if (!req.result.objectStoreNames.contains(IDB_STORE)) {
-          req.result.createObjectStore(IDB_STORE);
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    } catch (err) {
-      reject(err);
-    }
-  });
-  _dbPromise.catch(() => { _dbPromise = null; });
-  return _dbPromise;
-}
-
-async function idbLoad() {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, "readonly");
-    const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
-    req.onsuccess = () => resolve(req.result || null);
+  const p = new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(IDB_STORE)) req.result.createObjectStore(IDB_STORE);
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => { if (_db === db) { _db = null; _dbPromise = null; } };
+      db.onversionchange = dropDB;
+      _db = db;
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
   });
-}
-
-async function idbSave(data) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, "readwrite");
-    tx.objectStore(IDB_STORE).put(data, IDB_KEY);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-function normalizeState(data) {
-  let statsOrder = Array.isArray(data && data.statsOrder) ? data.statsOrder.filter(k => DEFAULT_STATS_ORDER.includes(k)) : [];
-  DEFAULT_STATS_ORDER.forEach(k => { if (!statsOrder.includes(k)) statsOrder.push(k); });
-  return {
-    alters: ((data && data.alters) || []).map(({ folderId, ...a }) => a), // 以前のフォルダ番号は取り除く
-    posts: (data && data.posts) || [],
-    statsOrder,
-    trash: (data && Array.isArray(data.trash)) ? data.trash : [],
-    menu: normalizeMenu(data && data.menu),
-  };
+  _dbPromise = p;
+  p.catch(() => { if (_dbPromise === p) _dbPromise = null; });
+  return p;
 }
 
 // iOSではDBの接続が一時的に切れることがあるため、つなぎ直して再試行する
@@ -133,32 +110,222 @@ async function withDbRetry(fn) {
     try { return await fn(); }
     catch (err) {
       if (i >= 2) throw err;
-      _dbPromise = null;
+      dropDB();
       await new Promise(r => setTimeout(r, 300 * (i + 1)));
     }
   }
 }
 
-async function loadInitialState() {
-  // 1. Try IndexedDB first. 読めなかったときは例外のまま返す（空のデータで上書きしないため）
-  const idbData = await withDbRetry(idbLoad);
-  if (idbData) return normalizeState(idbData);
+// 1回の読み書き。書き込みが確定したときだけ成功とし、中断（容量不足など）は失敗として返す
+function dbTx(mode, run) {
+  const go = db => new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, mode);
+    let result;
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = tx.onabort = () => reject(tx.error || new Error("aborted"));
+    try { run(tx.objectStore(IDB_STORE), v => { result = v; }); }
+    catch (err) { try { tx.abort(); } catch {} reject(err); }
+  });
+  return withDbRetry(() => (_db ? go(_db) : openDB().then(go)));
+}
 
-  // 2. Migrate from legacy localStorage if present
+// ---- 読み込んだデータの形を整える（壊れた項目があっても画面が開けるように） ----
+const isObj = x => !!x && typeof x === "object" && !Array.isArray(x);
+const objs = v => (Array.isArray(v) ? v.filter(isObj) : []);
+const asId = v => (v == null || v === "" ? uid() : v);
+const asText = v => (typeof v === "string" ? v : v == null ? "" : String(v));
+const asColor = v => (/^#[0-9a-f]{6}$/i.test(v || "") ? v : "#999999");
+const asImage = v => (typeof v === "string" && v ? v : null);
+function asTime(v) {
+  const n = v == null || v === "" ? NaN : Number(v);
+  return Number.isFinite(n) && Math.abs(n) <= 8.64e15 ? n : Date.now();
+}
+const cleanWho = x => ({ alterName: asText(x.alterName), alterColor: asColor(x.alterColor), alterEmoji: asText(x.alterEmoji) });
+function cleanAlter({ folderId, ...a }) { // 以前のフォルダ番号は取り除く
+  return { ...a, id: asId(a.id), name: asText(a.name), color: asColor(a.color), emoji: asText(a.emoji), bio: asText(a.bio), image: asImage(a.image) };
+}
+function cleanPoll(p) {
+  if (!isObj(p) || !Array.isArray(p.options)) return null;
+  return { ...p, options: objs(p.options).map(o => ({ ...o, text: asText(o.text) })), votes: isObj(p.votes) ? p.votes : {} };
+}
+function cleanReply(r) {
+  return { ...r, ...cleanWho(r), id: asId(r.id), content: asText(r.content), ts: asTime(r.ts) };
+}
+function cleanPost(p) {
+  const out = {
+    ...p, ...cleanWho(p), id: asId(p.id), content: asText(p.content), image: asImage(p.image), ts: asTime(p.ts),
+    tags: (Array.isArray(p.tags) ? p.tags : asText(p.tags).split(/[,\s、]+/)).filter(t => t != null && t !== "").map(asText),
+    replies: objs(p.replies).map(cleanReply),
+  };
+  if ("poll" in p) out.poll = cleanPoll(p.poll);
+  if ("quoteOf" in p) {
+    const q = p.quoteOf;
+    out.quoteOf = isObj(q) ? { ...q, ...cleanWho(q), content: asText(q.content), image: asImage(q.image), poll: cleanPoll(q.poll), ts: asTime(q.ts) } : null;
+  }
+  if ("repostOf" in p && !isObj(p.repostOf)) out.repostOf = null;
+  return out;
+}
+function cleanTrash(list) {
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  return objs(list).map(t => {
+    if (t.type === "member") return isObj(t.member) ? { ...t, member: cleanAlter(t.member) } : null;
+    if (t.type === "reply") return isObj(t.reply) ? { ...t, reply: cleanReply(t.reply), parentName: asText(t.parentName), parentContent: asText(t.parentContent) } : null;
+    return isObj(t.post) ? { ...t, post: cleanPost(t.post) } : null;
+  }).filter(t => t && t.deletedAt >= cutoff);
+}
+
+function normalizeState(data) {
+  const d = isObj(data) ? data : {};
+  const statsOrder = Array.isArray(d.statsOrder) ? d.statsOrder.filter((k, i, a) => DEFAULT_STATS_ORDER.includes(k) && a.indexOf(k) === i) : [];
+  DEFAULT_STATS_ORDER.forEach(k => { if (!statsOrder.includes(k)) statsOrder.push(k); });
+  return {
+    alters: objs(d.alters).map(cleanAlter),
+    posts: objs(d.posts).map(cleanPost),
+    statsOrder,
+    trash: cleanTrash(d.trash),
+    menu: normalizeMenu(d.menu),
+  };
+}
+
+// ---- 複数のタブで開いているときの突き合わせ ----
+// base: 最後にDBと一致していた内容 / mine: この画面の内容 / theirs: ほかの画面が保存した内容
+// 相手の内容を土台に、この画面で足した・変えた・消したものだけを反映する
+function mergeById(base, mine, theirs, { key = x => x.id, front = false, both } = {}) {
+  const b = new Map(base.map(x => [key(x), x])), m = new Map(mine.map(x => [key(x), x]));
+  const seen = new Set(), out = [];
+  theirs.forEach(t => {
+    const k = key(t);
+    seen.add(k);
+    if (b.has(k) && !m.has(k)) return; // この画面で消した
+    const changed = m.has(k) && m.get(k) !== b.get(k);
+    out.push(!changed ? t : both ? both(b.get(k), m.get(k), t) : m.get(k));
+  });
+  const added = mine.filter(x => !seen.has(key(x)) && b.get(key(x)) !== x);
+  return front ? [...added, ...out] : [...out, ...added];
+}
+const trashKey = t => t.type === "member" ? "m:" + t.member.id : t.type === "reply" ? "r:" + t.reply.id : "p:" + t.post.id;
+
+const MAIN_FIELDS = ["alters", "posts", "statsOrder", "trash", "menu"];
+const MAIN_OPS = {
+  revKey: MAIN_REV_KEY,
+  same: (a, b) => a === b || (!!a && !!b && MAIN_FIELDS.every(f => a[f] === b[f])),
+  read: (store, done) => { store.get(IDB_KEY).onsuccess = e => done(normalizeState(e.target.result)); },
+  write: (store, prev, next) => { store.put(next, IDB_KEY); },
+  merge: (base, mine, theirs) => ({
+    alters: mergeById(base.alters, mine.alters, theirs.alters),
+    posts: mergeById(base.posts, mine.posts, theirs.posts, {
+      front: true, both: (b, m, t) => ({ ...m, replies: mergeById(b ? b.replies || [] : [], m.replies || [], t.replies || []) }),
+    }),
+    trash: mergeById(base.trash, mine.trash, theirs.trash, { key: trashKey, front: true }),
+    statsOrder: mine.statsOrder !== base.statsOrder ? mine.statsOrder : theirs.statsOrder,
+    menu: mine.menu !== base.menu ? mine.menu : theirs.menu,
+  }),
+};
+
+const syncChannel = "BroadcastChannel" in window ? new BroadcastChannel("jinkaku-sns-sync") : null;
+
+// 画面の内容(value)とDBを一致させる。変更はすぐ保存し、失敗したら知らせて再試行する
+function useSynced({ value, ready, ops, apply }) {
+  const [error, setError] = useState(false);
+  const st = useRef({ synced: null, rev: 0, busy: false, timer: null }).current;
+  const now = useRef(null);
+  now.current = { value, ready, apply };
+
+  function setValue(v) { now.current.value = v; now.current.apply(v); }
+  function start(v, rev) { st.synced = v; st.rev = rev; } // 読み込んだ直後に呼ぶ
+
+  function save() {
+    if (!now.current.ready || st.busy || ops.same(now.current.value, st.synced)) return;
+    st.busy = true;
+    clearTimeout(st.timer);
+    const mine = now.current.value, base = st.synced;
+    dbTx("readwrite", (store, set) => {
+      store.get(ops.revKey).onsuccess = e => {
+        const cur = e.target.result || 0;
+        const finish = final => { store.put(cur + 1, ops.revKey); set({ final, rev: cur + 1 }); };
+        if (cur === st.rev) { ops.write(store, base, mine); finish(mine); }
+        else ops.read(store, theirs => { // ほかの画面が先に保存していた
+          const final = ops.merge(base, mine, theirs);
+          ops.write(store, theirs, final);
+          finish(final);
+        });
+      };
+    }).then(({ final, rev }) => {
+      st.synced = final;
+      st.rev = rev;
+      st.busy = false;
+      setError(false);
+      if (final !== mine) {
+        const cur = now.current.value;
+        setValue(ops.same(cur, mine) ? final : ops.merge(mine, cur, final));
+      }
+      if (syncChannel) syncChannel.postMessage(ops.revKey);
+      save(); // 保存中に変わった分
+    }).catch(() => {
+      st.busy = false;
+      setError(true);
+      st.timer = setTimeout(save, 4000);
+    });
+  }
+
+  function pull() { // ほかの画面の保存を取り込む
+    if (!now.current.ready || st.busy) return;
+    if (!ops.same(now.current.value, st.synced)) { save(); return; }
+    st.busy = true;
+    dbTx("readonly", (store, set) => {
+      store.get(ops.revKey).onsuccess = e => {
+        const rev = e.target.result || 0;
+        if (rev !== st.rev) ops.read(store, v => set({ v, rev }));
+      };
+    }).then(x => {
+      if (!x) return;
+      const base = st.synced, cur = now.current.value;
+      st.synced = x.v;
+      st.rev = x.rev;
+      setValue(ops.same(cur, base) ? x.v : ops.merge(base, cur, x.v));
+    }).catch(() => {}).then(() => { st.busy = false; save(); });
+  }
+
+  useEffect(() => { save(); }, [value, ready]);
+  useEffect(() => {
+    const vis = () => (document.visibilityState === "hidden" ? save() : pull());
+    const msg = e => { if (e.data === ops.revKey) pull(); };
+    document.addEventListener("visibilitychange", vis);
+    window.addEventListener("pagehide", save);
+    if (syncChannel) syncChannel.addEventListener("message", msg);
+    return () => {
+      document.removeEventListener("visibilitychange", vis);
+      window.removeEventListener("pagehide", save);
+      if (syncChannel) syncChannel.removeEventListener("message", msg);
+      clearTimeout(st.timer);
+    };
+  }, []);
+  return { error, start };
+}
+
+// 戻り値: { state, rev }。読めなかったときは例外のまま返す（空のデータで上書きしないため）
+async function loadInitialState() {
+  const got = await dbTx("readonly", (store, set) => {
+    const o = { rev: 0, data: null };
+    set(o);
+    store.get(MAIN_REV_KEY).onsuccess = e => { o.rev = e.target.result || 0; };
+    store.get(IDB_KEY).onsuccess = e => { o.data = e.target.result || null; };
+  });
+  if (got.data) return { state: normalizeState(got.data), rev: got.rev };
+
+  // Migrate from legacy localStorage if present
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      const migrated = normalizeState(JSON.parse(raw));
+      const state = normalizeState(JSON.parse(raw));
       try {
-        await idbSave(migrated);
+        await dbTx("readwrite", store => { store.put(state, IDB_KEY); });
         localStorage.removeItem(STORAGE_KEY);
       } catch {}
-      return migrated;
+      return { state, rev: got.rev };
     }
   } catch {}
-
-  // 3. Nothing found
-  return normalizeState(null);
+  return { state: normalizeState(null), rev: got.rev };
 }
 
 function uid() {
@@ -453,106 +620,95 @@ function talkStyle(st) {
 }
 
 function normalizeTalk(src) {
-  const d = src && typeof src === "object" ? src : {};
+  const d = isObj(src) ? src : {};
   const arr = v => (Array.isArray(v) ? v : []);
-  const rooms = arr(d.rooms).filter(r => r && r.id).map(({ folderId, ...r }) => ({
-    ...r, name: r.name || "", memberIds: arr(r.memberIds), rightIds: arr(r.rightIds), style: talkStyle(r.style),
-  }));
+  const cleanMsg = m => ({
+    ...m, id: asId(m.id), text: asText(m.text), image: asImage(m.image), ts: asTime(m.ts),
+    ...("quote" in m ? { quote: isObj(m.quote) ? { ...m.quote, text: asText(m.quote.text) } : null } : {}),
+  });
+  const cleanRoom = ({ folderId, ...r }) => ({
+    ...r, name: asText(r.name), memberIds: arr(r.memberIds), rightIds: arr(r.rightIds), style: talkStyle(r.style),
+  });
+  const rooms = objs(d.rooms).filter(r => r.id).map(cleanRoom);
   const msgs = {};
-  rooms.forEach(r => { msgs[r.id] = arr(d.msgs && d.msgs[r.id]).filter(m => m && m.id); });
+  rooms.forEach(r => { msgs[r.id] = objs(isObj(d.msgs) ? d.msgs[r.id] : null).map(cleanMsg); });
+  const ghosts = {};
+  if (isObj(d.ghosts)) Object.keys(d.ghosts).forEach(id => {
+    const g = d.ghosts[id];
+    if (isObj(g)) ghosts[id] = { name: asText(g.name), color: asColor(g.color), emoji: asText(g.emoji) };
+  });
   const cutoff = Date.now() - DAY_MS;
-  return {
-    rooms, msgs,
-    ghosts: d.ghosts && typeof d.ghosts === "object" ? d.ghosts : {},
-    trash: arr(d.trash).filter(t => t && t.deletedAt >= cutoff),
+  const trash = objs(d.trash).map(t => {
+    if (t.type === "room") return isObj(t.room) && t.room.id ? { ...t, name: asText(t.name), room: cleanRoom(t.room), msgs: objs(t.msgs).map(cleanMsg) } : null;
+    return isObj(t.msg) ? { ...t, roomName: asText(t.roomName), msg: cleanMsg(t.msg) } : null;
+  }).filter(t => t && t.deletedAt >= cutoff);
+  return { rooms, msgs, ghosts, trash };
+}
+
+function readTalk(store, done) {
+  store.get(TALK_INDEX_KEY).onsuccess = e => {
+    const index = isObj(e.target.result) ? e.target.result : {};
+    const ids = objs(index.rooms).map(r => r.id).filter(Boolean), msgs = {};
+    let left = ids.length;
+    if (!left) { done(normalizeTalk(index)); return; }
+    ids.forEach(id => {
+      store.get(TALK_ROOM_PREFIX + id).onsuccess = ev => {
+        msgs[id] = ev.target.result || [];
+        if (--left === 0) done(normalizeTalk({ ...index, msgs }));
+      };
+    });
   };
 }
 
-async function loadTalk() {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, "readonly");
-    const store = tx.objectStore(IDB_STORE);
-    let index = null;
-    const msgs = {};
-    const req = store.get(TALK_INDEX_KEY);
-    req.onsuccess = () => {
-      index = req.result || null;
-      ((index && index.rooms) || []).forEach(r => {
-        const q = store.get(TALK_ROOM_PREFIX + r.id);
-        q.onsuccess = () => { msgs[r.id] = q.result || []; };
-      });
-    };
-    tx.oncomplete = () => resolve(normalizeTalk({ ...(index || {}), msgs }));
-    tx.onerror = tx.onabort = () => reject(tx.error);
-  });
-}
-
-async function saveTalk(prev, next) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, "readwrite");
-    const store = tx.objectStore(IDB_STORE);
+const talkTrashKey = t => (t.type === "room" ? "room:" + t.room.id : "msg:" + t.msg.id) + ":" + t.deletedAt;
+const TALK_OPS = {
+  revKey: TALK_REV_KEY,
+  same: (a, b) => a === b || (!!a && !!b && a.rooms === b.rooms && a.msgs === b.msgs && a.ghosts === b.ghosts && a.trash === b.trash),
+  read: readTalk,
+  write: (store, prev, next) => { // 変更のあったルームだけ書き込む
     const { msgs, ...index } = next;
     store.put(index, TALK_INDEX_KEY);
-    Object.keys(msgs).forEach(id => {
-      if (msgs[id] !== prev.msgs[id]) store.put(msgs[id], TALK_ROOM_PREFIX + id);
-    });
+    Object.keys(msgs).forEach(id => { if (msgs[id] !== prev.msgs[id]) store.put(msgs[id], TALK_ROOM_PREFIX + id); });
     Object.keys(prev.msgs).forEach(id => { if (!msgs[id]) store.delete(TALK_ROOM_PREFIX + id); });
-    tx.oncomplete = () => resolve();
-    tx.onerror = tx.onabort = () => reject(tx.error);
-  });
-}
+  },
+  merge: (base, mine, theirs) => {
+    const rooms = mergeById(base.rooms, mine.rooms, theirs.rooms);
+    const msgs = {};
+    rooms.forEach(({ id }) => {
+      const b = base.msgs[id], m = mine.msgs[id], t = theirs.msgs[id];
+      msgs[id] = !t ? m || [] : !m || m === b ? t : mergeById(b || [], m, t);
+    });
+    return { rooms, msgs, ghosts: { ...theirs.ghosts, ...mine.ghosts }, trash: mergeById(base.trash, mine.trash, theirs.trash, { key: talkTrashKey, front: true }) };
+  },
+};
 
 function useTalkStore() {
   const [talk, setTalk] = useState(EMPTY_TALK);
   const [status, setStatus] = useState("loading"); // loading | ready | error
-  const [saveError, setSaveError] = useState(false);
-  const savedRef = useRef(EMPTY_TALK);
-  const talkRef = useRef(talk);
-  talkRef.current = talk;
+  const sync = useSynced({ value: talk, ready: status === "ready", ops: TALK_OPS, apply: setTalk });
 
   useEffect(() => {
     let cancelled = false;
-    withDbRetry(loadTalk).then(t => {
+    dbTx("readonly", (store, set) => {
+      const o = { rev: 0, talk: null };
+      set(o);
+      store.get(TALK_REV_KEY).onsuccess = e => { o.rev = e.target.result || 0; };
+      readTalk(store, t => { o.talk = t; });
+    }).then(o => {
       if (cancelled) return;
-      savedRef.current = t;
-      setTalk(t);
+      sync.start(o.talk, o.rev);
+      setTalk(o.talk);
       setStatus("ready");
     }).catch(() => { if (!cancelled) setStatus("error"); }); // 読めなかったときは保存もしない（上書き防止）
     return () => { cancelled = true; };
   }, []);
 
-  function persist() {
-    const next = talkRef.current;
-    if (next === savedRef.current) return;
-    saveTalk(savedRef.current, next)
-      .then(() => { savedRef.current = next; setSaveError(false); })
-      .catch(() => setSaveError(true));
-  }
-
-  useEffect(() => {
-    if (status !== "ready") return;
-    const t = setTimeout(persist, 300);
-    return () => clearTimeout(t);
-  }, [talk, status]);
-
-  useEffect(() => {
-    if (status !== "ready") return;
-    const flush = () => { if (document.visibilityState === "hidden") persist(); };
-    document.addEventListener("visibilitychange", flush);
-    window.addEventListener("pagehide", persist);
-    return () => {
-      document.removeEventListener("visibilitychange", flush);
-      window.removeEventListener("pagehide", persist);
-    };
-  }, [status]);
-
-  function replaceTalk(data) {
-    setTalk(data ? normalizeTalk(data) : EMPTY_TALK);
+  function replaceTalk(data) { // data: normalizeTalk済みの内容、またはnull（全消去）
+    if (status === "error") sync.start(EMPTY_TALK, 0);
+    setTalk(data || EMPTY_TALK);
     setStatus("ready");
   }
-  return { talk, setTalk, status, saveError, replaceTalk };
+  return { talk, setTalk, status, saveError: sync.error, replaceTalk };
 }
 
 // ---- 小物 ----
@@ -1399,8 +1555,17 @@ function TalkMessageMenu({ title, rect, right, box, items, onClose }) {
   );
 }
 
+function SaveErrorNote({ onBackup }) {
+  return (
+    <div role="alert" style={{ margin: "10px 12px 0", padding: "10px 12px", borderRadius: 12, background: "#f3e3e3", color: "#b06b6b", fontSize: 12, lineHeight: 1.6, display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+      <div style={{ flex: 1 }}>最新の内容を保存できていません。自動で保存し直しています。この案内が消えるまでアプリを閉じず、念のためファイルに保存してください。</div>
+      <button onClick={onBackup} style={{ ...tkBtn, background: "#ffffff", flexShrink: 0 }}>ファイルに保存</button>
+    </div>
+  );
+}
+
 // ---- ルーム画面 ----
-function TalkRoom({ room, msgs, alters, byId, jump, setTalk, onBack, onSettings }) {
+function TalkRoom({ room, msgs, alters, byId, jump, setTalk, onBack, onSettings, saveNote }) {
   const box = useViewportBox();
   const rootRef = useRef(null);
   useTouchLock(rootRef);
@@ -1558,6 +1723,7 @@ function TalkRoom({ room, msgs, alters, byId, jump, setTalk, onBack, onSettings 
         )}
       </div>
 
+      {saveNote}
       <div style={{ flex: 1, minHeight: 0, background: TALK_BG }}>
         <div ref={listRef} onScroll={e => { const el = e.currentTarget; atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60; }} style={{ height: "100%", overflowY: "auto", overscrollBehavior: "contain", WebkitOverflowScrolling: "touch", paddingBottom: 14, boxSizing: "border-box" }}>
           {msgs.length === 0 && <div style={{ textAlign: "center", color: "#00000033", padding: "60px 20px", fontSize: 14 }}>まだ発言がありません。</div>}
@@ -1635,7 +1801,7 @@ function TalkNotReady({ status }) {
 }
 
 function TalkTab({ store, alters, byId, onOpen, onSheet }) {
-  const { talk, setTalk, status, saveError } = store;
+  const { talk, setTalk, status } = store;
   if (status !== "ready") return <TalkNotReady status={status} />;
   const rooms = [...talk.rooms].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   const today = dateKey(Date.now());
@@ -1644,7 +1810,6 @@ function TalkTab({ store, alters, byId, onOpen, onSheet }) {
   } });
   return (
     <div style={{ padding: "8px 16px" }}>
-      {saveError && <div style={{ padding: "10px 12px", borderRadius: 12, background: "#f3e3e3", color: "#b06b6b", fontSize: 12, lineHeight: 1.6, marginBottom: 10 }}>トークを保存できませんでした。端末の空き容量を確認し、「バックアップ/概要」からファイルに保存してください。</div>}
       <button onClick={newRoom} disabled={!alters.length} style={{ width: "100%", padding: 11, borderRadius: 12, border: "1px dashed #00000022", background: "transparent", color: "#00000088", fontSize: 13, cursor: "pointer", fontFamily: "inherit", marginBottom: 8 }}>＋ 新しいトーク</button>
       {rooms.length === 0 && <div style={{ textAlign: "center", color: "#00000033", padding: "40px 20px", fontSize: 14, lineHeight: 1.8 }}>{!alters.length ? "先に右上のメニューの「メンバー」から登録してください。" : "まだトークがありません。"}</div>}
       {rooms.map(r => {
@@ -1670,7 +1835,7 @@ function TalkTab({ store, alters, byId, onOpen, onSheet }) {
 }
 
 // ---- ルーム画面と設定。どのタブの上にも重ねて開ける（閉じると元の場所に戻る） ----
-function TalkLayer({ store, alters, byId, open, setOpen, sheet, setSheet }) {
+function TalkLayer({ store, alters, byId, open, setOpen, sheet, setSheet, saveNote }) {
   const { talk, setTalk } = store;
   const room = open && talk.rooms.find(r => r.id === open.id);
   function saveRoom(r) {
@@ -1696,7 +1861,7 @@ function TalkLayer({ store, alters, byId, open, setOpen, sheet, setSheet }) {
     <React.Fragment>
       {room && (
         <TalkRoom key={"room-" + room.id} room={room} msgs={talk.msgs[room.id] || []} alters={alters} byId={byId} jump={open.msgId ? open : null} setTalk={setTalk}
-          onBack={() => setOpen(null)} onSettings={() => setSheet({ room })} />
+          onBack={() => setOpen(null)} onSettings={() => setSheet({ room })} saveNote={saveNote} />
       )}
       {sheet && <TalkRoomSheet key={"sheet-" + sheet.room.id} room={sheet.room} isNew={sheet.isNew} alters={alters} onSave={saveRoom} onDelete={() => deleteRoom(sheet.room.id)} onClose={() => setSheet(null)} />}
     </React.Fragment>
@@ -1842,6 +2007,13 @@ function App() {
   const [editReplyDraft, setEditReplyDraft] = useState("");
   const [replyMenuOpenKey, setReplyMenuOpenKey] = useState(null);
   const [importMessage, setImportMessage] = useState("");
+  const [pendingImport, setPendingImport] = useState(null); // 確認待ちの復元データ
+  const [updateReady, setUpdateReady] = useState(false);
+  useEffect(() => {
+    const on = () => setUpdateReady(true);
+    window.addEventListener("jinkaku-update", on);
+    return () => window.removeEventListener("jinkaku-update", on);
+  }, []);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedTag, setSelectedTag] = useState(null);
   const [selectedMember, setSelectedMember] = useState(null);
@@ -1888,19 +2060,28 @@ function App() {
   }, [needTalkEntries, talk.rooms, talk.msgs, talkById]);
   useEffect(() => setResultLimit(100), [searchQuery, selectedTag, selectedMember, selectedDate, imageOnly, switchOnly, pollOnly, talkOnly, tab]);
 
+  const mainValue = React.useMemo(() => ({ alters, posts, statsOrder, trash, menu }), [alters, posts, statsOrder, trash, menu]);
+  const mainSync = useSynced({
+    value: mainValue, ready: loaded, ops: MAIN_OPS,
+    apply: v => {
+      setAlters(v.alters); setPosts(v.posts); setStatsOrder(v.statsOrder); setTrash(v.trash); setMenu(v.menu);
+      setActiveAlterId(id => v.alters.some(a => a.id === id) ? id : v.alters[0] ? v.alters[0].id : null);
+    },
+  });
+  const saveError = mainSync.error || talkStore.saveError;
+
   useEffect(() => {
     let cancelled = false;
-    loadInitialState().then(data => {
+    loadInitialState().then(({ state: data, rev }) => {
       if (cancelled) return;
+      mainSync.start(data, rev);
       setAlters(data.alters);
       setPosts(data.posts);
       setStatsOrder(data.statsOrder);
       setMenu(data.menu);
       // タイムラインを隠しているときは、メニューの先頭の画面から始める
       if (data.menu.hidden.includes("timeline")) setTab(data.menu.order.find(k => !data.menu.hidden.includes(k)));
-      // Keep deleted posts for 1 day only
-      const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-      setTrash((data.trash || []).filter(t => t.deletedAt >= cutoff));
+      setTrash(data.trash); // 1日を過ぎたものは読み込み時に除いてある
       // Restore saved draft + last active member (survives leaving the app)
       let saved = null;
       try { saved = JSON.parse(localStorage.getItem(DRAFT_KEY) || "null"); } catch {}
@@ -1928,30 +2109,6 @@ function App() {
       }
     } catch {}
   }, [draft, draftTags, draftImage, activeAlterId, loaded]);
-
-  useEffect(() => {
-    if (!loaded) return;
-    const t = setTimeout(() => {
-      idbSave({ alters, posts, statsOrder, trash, menu }).catch(() => {});
-    }, 400);
-    return () => clearTimeout(t);
-  }, [alters, posts, statsOrder, trash, menu, loaded]);
-
-  // Flush latest data immediately when the app is hidden/closed (covers the debounce gap)
-  useEffect(() => {
-    if (!loaded) return;
-    const flush = () => {
-      if (document.visibilityState === "hidden") {
-        idbSave({ alters, posts, statsOrder, trash, menu }).catch(() => {});
-      }
-    };
-    document.addEventListener("visibilitychange", flush);
-    window.addEventListener("pagehide", flush);
-    return () => {
-      document.removeEventListener("visibilitychange", flush);
-      window.removeEventListener("pagehide", flush);
-    };
-  }, [alters, posts, statsOrder, trash, menu, loaded]);
 
   // Purge trash items older than 1 day (checked when trash changes)
   useEffect(() => {
@@ -2552,33 +2709,38 @@ function App() {
     }
   }
 
-  function applyImportedData(text) {
-    try {
-      const data = JSON.parse(text);
-      if (!data || typeof data !== "object") throw new Error("invalid");
-      if (Array.isArray(data.alters)) setAlters(data.alters);
-      if (Array.isArray(data.posts)) setPosts(data.posts);
-      if (Array.isArray(data.trash)) setTrash(data.trash);
-      if (data.menu) setMenu(normalizeMenu(data.menu));
-      if (Array.isArray(data.statsOrder)) {
-        const restored = data.statsOrder.filter(k => DEFAULT_STATS_ORDER.includes(k));
-        DEFAULT_STATS_ORDER.forEach(k => { if (!restored.includes(k)) restored.push(k); });
-        setStatsOrder(restored);
-      }
-      if (data.alters && data.alters.length > 0) setActiveAlterId(data.alters[0].id);
-      const hasTalk = !!data.talk && Array.isArray(data.talk.rooms);
-      if (hasTalk) talkStore.replaceTalk(data.talk);
-      markBackedUp();
-      setImportMessage(hasTalk || talkCount === 0 ? "復元しました。" : "復元しました。このファイルにはトークのデータがないため、トークは今のまま残しています。");
-    } catch {
-      setImportMessage("読み込みに失敗しました。ファイルの形式を確認してください。");
+  // ファイルを検査して、確認画面に出す。ここではまだ何も変えない
+  function prepareImport(text) {
+    setImportMessage("");
+    setPendingImport(null);
+    let raw = null;
+    try { raw = JSON.parse(text); } catch {}
+    if (!isObj(raw) || !Array.isArray(raw.alters) || !Array.isArray(raw.posts)) {
+      setImportMessage("人格メモのバックアップファイルではないため、読み込みませんでした。今のデータは変わっていません。");
+      return;
     }
+    const talkData = isObj(raw.talk) && Array.isArray(raw.talk.rooms) ? normalizeTalk(raw.talk) : null;
+    setPendingImport({ raw, data: normalizeState(raw), talk: talkData });
+  }
+
+  function applyImport() {
+    const { raw, data, talk: talkData } = pendingImport;
+    setAlters(data.alters);
+    setPosts(data.posts);
+    if (Array.isArray(raw.trash)) setTrash(data.trash);
+    if (raw.menu) setMenu(data.menu);
+    if (Array.isArray(raw.statsOrder)) setStatsOrder(data.statsOrder);
+    setActiveAlterId(data.alters[0] ? data.alters[0].id : null);
+    if (talkData) talkStore.replaceTalk(talkData);
+    markBackedUp();
+    setPendingImport(null);
+    setImportMessage(talkData || talkCount === 0 ? "復元しました。" : "復元しました。このファイルにはトークのデータがないため、トークは今のまま残しています。");
   }
 
   function handleImportFile(file) {
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => applyImportedData(String(reader.result || ""));
+    reader.onload = () => prepareImport(String(reader.result || ""));
     reader.onerror = () => setImportMessage("ファイルの読み込みに失敗しました。");
     reader.readAsText(file);
   }
@@ -2590,7 +2752,6 @@ function App() {
     setActiveAlterId(null);
     setTrash([]);
     setMenu(DEFAULT_MENU);
-    idbSave({ alters: [], posts: [], statsOrder: DEFAULT_STATS_ORDER, trash: [], menu: DEFAULT_MENU }).catch(() => {});
     talkStore.replaceTalk(null);
     try { localStorage.removeItem(STORAGE_KEY); localStorage.removeItem(TALK_DRAFTS_KEY); } catch {}
   }
@@ -2697,7 +2858,7 @@ function App() {
           onDone={(img, avg) => { if (cropCb) cropCb(img, avg); closeCropper(); }}
         />
       )}
-      <TalkLayer store={talkStore} alters={alters} byId={talkById} open={talkOpen} setOpen={setTalkOpen} sheet={talkSheet} setSheet={setTalkSheet} />
+      <TalkLayer store={talkStore} alters={alters} byId={talkById} open={talkOpen} setOpen={setTalkOpen} sheet={talkSheet} setSheet={setTalkSheet} saveNote={saveError ? <SaveErrorNote onBackup={downloadBackup} /> : null} />
       {confirmDeleteReply && (
         <ConfirmDelete onClose={() => setConfirmDeleteReply(null)} onDelete={() => {
           deleteReply(confirmDeleteReply.postId, confirmDeleteReply.replyId);
@@ -2811,6 +2972,24 @@ function App() {
           </button>
         ))}
       </div>
+      )}
+
+      {saveError && <SaveErrorNote onBackup={downloadBackup} />}
+
+      {/* 新しいバージョンのお知らせ（入力中の内容を守るため、自動では読み込み直さない） */}
+      {updateReady && (
+        <div style={{
+          margin: "10px 12px 0", padding: "10px 12px", borderRadius: 12,
+          background: "#00000006", border: "1px solid #00000012",
+          display: "flex", alignItems: "center", gap: 10,
+        }}>
+          <div style={{ flex: 1, fontSize: 12, color: "#00000077", lineHeight: 1.6 }}>新しいバージョンがあります。入力中のものがあれば、保存してから更新してください。</div>
+          <button onClick={() => window.location.reload()} style={{ ...tkBtnMain, flexShrink: 0 }}>更新</button>
+          <button onClick={() => setUpdateReady(false)} aria-label="更新の案内を閉じる" style={{
+            flexShrink: 0, background: "transparent", border: "none", color: "#00000033",
+            fontSize: 16, cursor: "pointer", padding: "0 2px", lineHeight: 1,
+          }}>×</button>
+        </div>
       )}
 
       {/* Backup reminder */}
@@ -4122,6 +4301,21 @@ function App() {
                   onChange={e => { handleImportFile(e.target.files[0]); e.target.value = ""; }} />
               </label>
             </div>
+            {pendingImport && (() => {
+              const count = (a, p, t) => `メンバー${a.length}人・投稿${p.length}件・トーク${t ? `${t.rooms.length}件（発言${Object.values(t.msgs).reduce((n, l) => n + l.length, 0)}件）` : "のデータなし"}`;
+              return (
+                <div role="group" aria-label="復元の確認" style={{ marginTop: 12, border: "1px solid #00000014", borderRadius: 12, padding: "12px 14px", fontSize: 12, color: "#00000077", lineHeight: 1.8 }}>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: "#2d2a3a" }}>このファイルで置き換えますか？</div>
+                  <div>今のデータ：{count(alters, posts, talk)}</div>
+                  <div>ファイル：{count(pendingImport.data.alters, pendingImport.data.posts, pendingImport.talk)}</div>
+                  <div>今のデータはファイルの内容に置き換わり、元に戻せません。{!pendingImport.talk && "トークは今のまま残ります。"}</div>
+                  <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                    <button onClick={applyImport} style={tkBtnMain}>置き換える</button>
+                    <button onClick={() => setPendingImport(null)} style={tkBtn}>キャンセル</button>
+                  </div>
+                </div>
+              );
+            })()}
             {importMessage && <div style={{ marginTop: 10, fontSize: 12, color: "#00000099" }}>{importMessage}</div>}
 
             <div style={{ marginTop: 28, paddingTop: 18, borderTop: "1px solid #00000010" }}>
@@ -4170,7 +4364,7 @@ function App() {
             <div style={{ marginTop: 28, paddingTop: 18, borderTop: "1px solid #00000010" }}>
               <div style={{ marginBottom: 6, fontSize: 13, fontWeight: 700, color: "#2d2a3a" }}>アプリの更新について</div>
               <div style={{ fontSize: 12, color: "#00000066", lineHeight: 1.9 }}>
-                新しいバージョンが公開されると、アプリを開いたときに自動で更新されます。反映されないときは、アプリを一度完全に閉じて開き直してください。データはそのまま引き継がれます。
+                アプリを開いたときに、新しいバージョンが自動で読み込まれます。開いている間に公開されたときは、画面の上に「更新」ボタンが出ます。反映されないときは、アプリを一度完全に閉じて開き直してください。データはそのまま引き継がれます。
               </div>
             </div>
 
@@ -4201,7 +4395,41 @@ function App() {
   );
 }
 
-ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+// 表示中にエラーが起きても真っ白にせず、保存済みのデータを取り出せるようにする
+class RescueBoundary extends React.Component {
+  constructor(props) { super(props); this.state = { failed: false, message: "" }; }
+  static getDerivedStateFromError() { return { failed: true }; }
+  async rescue() {
+    try {
+      const o = await dbTx("readonly", (store, set) => {
+        const r = { main: null, index: null, msgs: {} };
+        set(r);
+        store.get(IDB_KEY).onsuccess = e => { r.main = e.target.result; };
+        store.get(TALK_INDEX_KEY).onsuccess = e => {
+          r.index = e.target.result;
+          objs(r.index && r.index.rooms).forEach(x => { store.get(TALK_ROOM_PREFIX + x.id).onsuccess = ev => { r.msgs[x.id] = ev.target.result || []; }; });
+        };
+      });
+      const text = JSON.stringify({ ...(o.main || {}), ...(o.index ? { talk: { ...o.index, msgs: o.msgs } } : {}) });
+      await shareTalkFiles([new File([text], "jinkaku-memo-rescue.json", { type: "application/json" })]);
+    } catch { this.setState({ message: "取り出せませんでした。アプリを開き直して、もう一度お試しください。" }); }
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div style={{ padding: "26vh 24px 0", textAlign: "center", color: "#00000077", fontSize: 13, lineHeight: 1.9 }}>
+        画面を表示できませんでした。<br />保存済みのデータは端末に残っています。<br />先にファイルに保存してから、読み込み直してください。
+        <div style={{ display: "flex", justifyContent: "center", gap: 8, marginTop: 16 }}>
+          <button onClick={() => this.rescue()} style={tkBtnMain}>データをファイルに保存</button>
+          <button onClick={() => window.location.reload()} style={tkBtn}>もう一度読み込む</button>
+        </div>
+        {this.state.message && <div style={{ marginTop: 12 }}>{this.state.message}</div>}
+      </div>
+    );
+  }
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<RescueBoundary><App /></RescueBoundary>);
 
 // Register service worker for PWA / offline, with automatic updates.
 if ("serviceWorker" in navigator) {
@@ -4221,12 +4449,13 @@ if ("serviceWorker" in navigator) {
       });
     }).catch(() => {});
 
-    // When the new worker takes control, reload once so the latest UI shows.
-    let refreshing = false;
+    // 新しいSWに切り替わっても、入力中の内容を守るため自動では読み込み直さない。
+    // 開いている画面のほうが古いときだけ、更新の案内を出す。
     navigator.serviceWorker.addEventListener("controllerchange", () => {
-      if (refreshing) return;
-      refreshing = true;
-      window.location.reload();
+      fetch("./index.html", { cache: "no-store" }).then(r => r.text()).then(t => {
+        const m = /const APP_VERSION = "([^"]+)"/.exec(t);
+        if (m && m[1] !== APP_VERSION) window.dispatchEvent(new Event("jinkaku-update"));
+      }).catch(() => {});
     });
 
     // Re-check for updates when returning to the app.
