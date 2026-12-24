@@ -45,7 +45,7 @@ const { useState, useEffect, useRef } = React;
 
 const STORAGE_KEY = "jinkaku-sns-v1"; // legacy localStorage key (for migration)
 const DRAFT_KEY = "jinkaku-sns-draft"; // localStorage key for in-progress compose + active member
-const APP_VERSION = "3.5"; // user-facing version, shown under 概要; bump on each update
+const APP_VERSION = "3.6"; // user-facing version, shown under 概要; bump on each update
 const LAST_BACKUP_KEY = "jinkaku-sns-last-backup"; // localStorage: timestamp of last file export
 const BACKUP_REMIND_DAYS = 7; // remind to export a backup after this many days
 const PALETTE = ["#a89ce0","#8fbce8","#7fd1bf","#f3a8b8","#f5cf8f","#f3b0d4","#8fd6de","#b3d98f","#f5c19a","#cfa8e0"];
@@ -326,6 +326,17 @@ async function loadInitialState() {
     }
   } catch {}
   return { state: normalizeState(null), rev: got.rev };
+}
+
+// 投稿・返信・引用に控えてある名前と色を、メンバーの今の内容にそろえる
+function stampMember(posts, who) {
+  const set = x => x.alterId !== who.id || (x.alterName === who.name && x.alterColor === who.color && x.alterEmoji === who.emoji)
+    ? x : { ...x, alterName: who.name, alterColor: who.color, alterEmoji: who.emoji };
+  return posts.map(p => {
+    const replies = (p.replies || []).map(set), quoteOf = p.quoteOf ? set(p.quoteOf) : p.quoteOf;
+    const n = set(p), changed = quoteOf !== p.quoteOf || replies.some((r, i) => r !== p.replies[i]);
+    return changed ? { ...n, replies, quoteOf } : n;
+  });
 }
 
 function uid() {
@@ -1214,7 +1225,7 @@ function TalkRoomSheet({ room, isNew, alters, onSave, onDelete, onClose }) {
 
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 22 }}>
         {!isNew && <button onClick={() => setConfirming(true)} style={tkBtn}>削除</button>}
-        <button disabled={!members.length} onClick={() => onSave({ ...f, name: f.name.trim(), rightIds: f.rightIds.filter(id => f.memberIds.includes(id)) })}
+        <button disabled={!members.length} onClick={() => onSave({ ...f, name: f.name.trim() })}
           style={{ ...tkBtnMain, opacity: members.length ? 1 : 0.4 }}>{isNew ? "作成" : "保存"}</button>
         <button onClick={onClose} style={tkBtn}>キャンセル</button>
       </div>
@@ -1610,7 +1621,11 @@ function TalkRoom({ room, msgs, alters, byId, jump, setTalk, onBack, onSettings,
     if (!scrollReq) return;
     if (scrollReq.bottom) { toBottom(); return; }
     const el = document.getElementById("tm-" + scrollReq.id);
-    if (!el) return;
+    if (!el) { // まだ表示していない過去の範囲へ移ったとき
+      const i = msgs.findIndex(m => m.id === scrollReq.id);
+      if (i >= 0 && i < from) { setFrom(Math.max(0, i - 20)); setScrollReq({ id: scrollReq.id, n: Date.now() }); }
+      return;
+    }
     el.scrollIntoView({ block: "center" });
     setFlashId(scrollReq.id);
     const t = setTimeout(() => setFlashId(null), 1400);
@@ -1961,6 +1976,9 @@ function OrderList({ items, value, onChange, defaults, locked, name }) {
   );
 }
 
+// depsが変わったときだけ中身を描き直す
+const Frozen = React.memo(({ render }) => render(), (a, b) => a.deps.length === b.deps.length && a.deps.every((d, i) => d === b.deps[i]));
+
 function App() {
   const [alters, setAlters] = useState([]);
   const [posts, setPosts] = useState([]);
@@ -2058,6 +2076,31 @@ function App() {
       });
     });
   }, [needTalkEntries, talk.rooms, talk.msgs, talkById]);
+  // 投稿と返信を1つの一覧にする（検索・カレンダー・統計・件数用）
+  const allEntries = React.useMemo(() => {
+    const out = [];
+    posts.forEach(p => {
+      out.push({
+        id: p.id, kind: "post", postId: p.id, replyId: null,
+        alterId: p.alterId, alterName: p.alterName, alterColor: p.alterColor, alterEmoji: p.alterEmoji,
+        content: p.content, image: p.image || null, tags: p.tags || [], ts: p.ts, bookmarked: !!p.bookmarked,
+        isSwitch: !!p.isSwitch, hasPoll: !!p.poll, poll: p.poll || null,
+      });
+      (p.replies || []).forEach(r => {
+        out.push({
+          id: r.id, kind: "reply", postId: p.id, replyId: r.id,
+          alterId: r.alterId, alterName: r.alterName, alterColor: r.alterColor, alterEmoji: r.alterEmoji,
+          content: r.content, tags: [], ts: r.ts, bookmarked: !!r.bookmarked,
+          parentContent: p.content, parentAlterName: (alters.find(a => a.id === p.alterId) || { name: p.alterName }).name || p.alterName,
+        });
+      });
+    });
+    return out.sort((a, b) => b.ts - a.ts);
+  }, [posts, alters]);
+  // 投稿とトークを合わせた一覧（統計では両方を「記録」と数える。メンバー一覧の件数は投稿のみ）
+  const searchEntries = React.useMemo(
+    () => talkEntries.length ? [...allEntries, ...talkEntries].sort((a, b) => b.ts - a.ts) : allEntries, [allEntries, talkEntries]);
+
   useEffect(() => setResultLimit(100), [searchQuery, selectedTag, selectedMember, selectedDate, imageOnly, switchOnly, pollOnly, talkOnly, tab]);
 
   const mainValue = React.useMemo(() => ({ alters, posts, statsOrder, trash, menu }), [alters, posts, statsOrder, trash, menu]);
@@ -2069,6 +2112,9 @@ function App() {
     },
   });
   const saveError = mainSync.error || talkStore.saveError;
+  useEffect(() => { // 端末の容量が減ったときに、保存データを自動で消さないようブラウザに頼む
+    if (loaded && navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  }, [loaded]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2157,36 +2203,15 @@ function App() {
     (lastBackupAt == null || (Date.now() - lastBackupAt) > BACKUP_REMIND_DAYS * 24 * 60 * 60 * 1000);
 
   // --- Search / history derived data ---
-  // Flatten posts + replies into a single list of entries for search/history
-  const allEntries = [];
-  posts.forEach(p => {
-    allEntries.push({
-      id: p.id, kind: "post", postId: p.id, replyId: null,
-      alterId: p.alterId, alterName: p.alterName, alterColor: p.alterColor, alterEmoji: p.alterEmoji,
-      content: p.content, image: p.image || null, tags: p.tags || [], ts: p.ts, bookmarked: !!p.bookmarked,
-      isSwitch: !!p.isSwitch, hasPoll: !!p.poll, poll: p.poll || null,
-    });
-    (p.replies || []).forEach(r => {
-      allEntries.push({
-        id: r.id, kind: "reply", postId: p.id, replyId: r.id,
-        alterId: r.alterId, alterName: r.alterName, alterColor: r.alterColor, alterEmoji: r.alterEmoji,
-        content: r.content, tags: [], ts: r.ts, bookmarked: !!r.bookmarked,
-        parentContent: p.content, parentAlterName: (alters.find(a => a.id === p.alterId) || { name: p.alterName }).name || p.alterName,
-      });
-    });
-  });
-  allEntries.sort((a, b) => b.ts - a.ts);
-
-  // 投稿とトークを合わせた一覧（統計では両方を「記録」と数える。メンバー一覧の件数は投稿のみ）
-  const searchEntries = talkEntries.length ? [...allEntries, ...talkEntries].sort((a, b) => b.ts - a.ts) : allEntries;
   const openTalk = (id, msgId) => setTalkOpen({ id, msgId });
 
-  const bookmarkedEntries = searchEntries.filter(e => e.bookmarked);
+  const bookmarkedEntries = tab !== "bookmarks" ? [] : searchEntries.filter(e => e.bookmarked);
 
-  const allTags = Array.from(new Set(posts.flatMap(p => p.tags || []))).sort();
+  const calendarEntries = tab === "search" ? searchEntries : []; // 使わない画面では数えない
+  const allTags = tab !== "search" ? [] : Array.from(new Set(posts.flatMap(p => p.tags || []))).sort();
 
   const postsByDate = {};
-  searchEntries.forEach(e => {
+  calendarEntries.forEach(e => {
     const k = dateKey(e.ts);
     postsByDate[k] = (postsByDate[k] || 0) + 1;
   });
@@ -2215,16 +2240,17 @@ function App() {
 
   // Year options for the calendar selector: span post years + current + a small margin
   const nowYear = new Date().getFullYear();
-  const postYears = Array.from(new Set(searchEntries.map(e => new Date(e.ts).getFullYear())));
+  const postYears = Array.from(new Set(calendarEntries.map(e => new Date(e.ts).getFullYear())));
   const minYear = Math.min(nowYear, calendarMonth.y, ...(postYears.length ? postYears : [nowYear]));
   const maxYear = Math.max(nowYear, calendarMonth.y, ...(postYears.length ? postYears : [nowYear]));
   const calendarYears = [];
   for (let yy = minYear - 1; yy <= maxYear + 1; yy++) calendarYears.push(yy);
 
   // --- Stats derived data ---
+  const statsEntries = tab === "stats" ? searchEntries : [];
 
   const monthlyCounts = Array.from({ length: 12 }, () => 0);
-  searchEntries.forEach(e => {
+  statsEntries.forEach(e => {
     const d = new Date(e.ts);
     if (d.getFullYear() === statsYear) monthlyCounts[d.getMonth()]++;
   });
@@ -2234,15 +2260,15 @@ function App() {
   // --- Member breakdown ---
   const memberCounts = alters.map(a => ({
     alter: a,
-    count: searchEntries.filter(e => e.alterId === a.id).length,
+    count: statsEntries.filter(e => e.alterId === a.id).length,
   })).sort((a, b) => b.count - a.count);
-  const memberTotal = searchEntries.length;
+  const memberTotal = statsEntries.length;
   const maxMemberCount = Math.max(1, ...memberCounts.map(m => m.count));
 
   // --- Time-of-day breakdown ---
   // 0: 朝 5-11, 1: 昼 11-17, 2: 夜 17-23, 3: 深夜 23-5
   const timeOfDayCounts = [0, 0, 0, 0];
-  searchEntries.forEach(e => {
+  statsEntries.forEach(e => {
     const h = new Date(e.ts).getHours();
     let idx;
     if (h >= 5 && h < 11) idx = 0;
@@ -2254,7 +2280,7 @@ function App() {
 
   // --- Weekday breakdown (0:Sun ... 6:Sat) ---
   const weekdayCounts = [0, 0, 0, 0, 0, 0, 0];
-  searchEntries.forEach(e => {
+  statsEntries.forEach(e => {
     weekdayCounts[new Date(e.ts).getDay()]++;
   });
 
@@ -2263,7 +2289,7 @@ function App() {
   const monthlyMonth = statsMonth % 12; // 0-11
   const daysInMonth = new Date(monthlyYear, monthlyMonth + 1, 0).getDate();
   const dailyCounts = new Array(daysInMonth).fill(0);
-  searchEntries.forEach(e => {
+  statsEntries.forEach(e => {
     const d = new Date(e.ts);
     if (d.getFullYear() === monthlyYear && d.getMonth() === monthlyMonth) {
       dailyCounts[d.getDate() - 1]++;
@@ -2275,8 +2301,10 @@ function App() {
 
 
 
+  const pollShort = pollEnabled && pollOptions.filter(t => t.trim()).length < 2;
+  const canPost = !!activeAlter && !pollShort && !!(draft.trim() || draftImage || quoting || pollEnabled);
   function post() {
-    if ((!draft.trim() && !draftImage && !quoting && !pollEnabled) || !activeAlter) return;
+    if (!canPost) return;
     const tags = draftTags.split(/[,\s、]+/).map(t => t.trim()).filter(Boolean);
     const newPost = {
       id: uid(),
@@ -2336,7 +2364,8 @@ function App() {
 
   function saveSwitchTime(postId) {
     const t = parseLocalInput(switchTsDraft);
-    if (!isNaN(t)) {
+    const target = posts.find(p => p.id === postId);
+    if (!isNaN(t) && target && switchTsDraft !== tsToLocalInput(target.ts)) { // 変えていなければ秒まで元のまま
       setPosts(prev => prev.map(p => p.id === postId ? { ...p, ts: t } : p));
     }
     setEditingSwitchId(null);
@@ -2361,7 +2390,10 @@ function App() {
         const canvas = document.createElement("canvas");
         canvas.width = width;
         canvas.height = height;
-        canvas.getContext("2d").drawImage(img, 0, 0, width, height);
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#ffffff"; // 透過部分が黒くならないように
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
         setter(canvas.toDataURL("image/jpeg", 0.4));
       };
       img.onerror = () => {
@@ -2519,8 +2551,13 @@ function App() {
     setEditPostImage(null);
   }
 
+  function canSavePost(p) {
+    return !!p && !!(editPostDraft.trim() || editPostImage || p.quoteOf || p.poll);
+  }
+
   function saveEditPost() {
-    if (!editPostDraft.trim() && !editPostImage) return;
+    const target = posts.find(p => p.id === editingPostId);
+    if (!canSavePost(target)) return;
     const tags = editPostTags.split(/[,\s、]+/).map(t => t.trim()).filter(Boolean);
     setPosts(prev => prev.map(p => p.id === editingPostId
       ? { ...p, content: editPostDraft.trim(), tags, image: editPostImage || null }
@@ -2601,10 +2638,11 @@ function App() {
   }
 
   function saveEdit() {
-    setAlters(prev => prev.map(a => a.id === editingId ? { ...editForm, name: editForm.name.trim() || a.name } : a));
-    setPosts(prev => prev.map(p => p.alterId === editingId
-      ? { ...p, alterName: editForm.name.trim() || p.alterName, alterColor: editForm.color, alterEmoji: editForm.emoji }
-      : p));
+    const old = alters.find(a => a.id === editingId);
+    const who = { ...editForm, name: editForm.name.trim() || (old ? old.name : "") };
+    setAlters(prev => prev.map(a => a.id === editingId ? who : a));
+    setPosts(prev => stampMember(prev, who));
+    setQuoting(q => q && stampMember([q], who)[0]);
     setEditingId(null);
     setEditForm(null);
   }
@@ -2619,6 +2657,7 @@ function App() {
     const remaining = alters.filter(a => a.id !== alterId);
     setAlters(remaining);
     const now = Date.now();
+    const current = target ? stampMember(posts, target) : posts; // 残る投稿・返信の名前を、削除時点のものにそろえる
     // トークの発言は残すので、名前と色だけ控えておく
     if (target) {
       setTalk(t => ({ ...t, ghosts: { ...t.ghosts, [alterId]: { name: target.name, color: target.color, emoji: target.emoji } } }));
@@ -2626,8 +2665,8 @@ function App() {
     if (!keepPosts) {
       // Move the member's own posts to trash (whole posts), and strip their replies from others
       const toTrash = [
-        ...posts.filter(p => p.alterId === alterId).map(p => ({ post: p, deletedAt: now })),
-        ...posts.filter(p => p.alterId !== alterId).flatMap(p => (p.replies || []).filter(r => r.alterId === alterId).map(r => replyTrashEntry(p, r, now))),
+        ...current.filter(p => p.alterId === alterId).map(p => ({ post: p, deletedAt: now })),
+        ...current.filter(p => p.alterId !== alterId).flatMap(p => (p.replies || []).filter(r => r.alterId === alterId).map(r => replyTrashEntry(p, r, now))),
       ];
       if (target || toTrash.length > 0) {
         setTrash(t => [
@@ -2636,9 +2675,10 @@ function App() {
           ...t,
         ]);
       }
-      setPosts(prev => prev.filter(p => p.alterId !== alterId)
+      setPosts(current.filter(p => p.alterId !== alterId)
         .map(p => ({ ...p, replies: (p.replies || []).filter(r => r.alterId !== alterId) })));
     } else if (target) {
+      setPosts(current);
       // Keep the deleted member in trash so it can be restored
       setTrash(t => [{ type: "member", member: target, deletedAt: now }, ...t]);
     }
@@ -2675,17 +2715,22 @@ function App() {
   }
 
   async function downloadBackup() {
+    const noTalk = talkStore.status !== "ready"; // トークを含められないときは、そう分かる名前にして、保存済みの扱いにもしない
+    const finished = () => {
+      if (noTalk) alert("トークのデータを読み込めていないため、このファイルにトークは入っていません。アプリを開き直してから、もう一度保存してください。");
+      else markBackedUp();
+    };
     const text = JSON.stringify({ alters, posts, statsOrder, trash, menu, ...(talkStore.status === "ready" ? { talk } : {}) });
     const now = new Date();
     const pad = n => String(n).padStart(2, "0");
-    const filename = `jinkaku-memo-backup-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}.json`;
+    const filename = `jinkaku-memo-backup-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}${noTalk ? "-no-talk" : ""}.json`;
 
     // iOS (especially home-screen PWAs) often can't trigger <a download>; use the share sheet instead.
     if (navigator.canShare && navigator.canShare({ files: [new File([text], filename, { type: "application/json" })] })) {
       try {
         const file = new File([text], filename, { type: "application/json" });
         await navigator.share({ files: [file] });
-        markBackedUp();
+        finished();
         return;
       } catch (err) {
         if (err && err.name === "AbortError") return; // user cancelled the share sheet
@@ -2703,7 +2748,7 @@ function App() {
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      markBackedUp();
+      finished();
     } finally {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
@@ -2752,6 +2797,10 @@ function App() {
     setActiveAlterId(null);
     setTrash([]);
     setMenu(DEFAULT_MENU);
+    setDraft(""); setDraftTags(""); setDraftImage(null); setQuoting(null);
+    setPollEnabled(false); setPollOptions(["", ""]);
+    setReplyingTo(null); setReplyDraft("");
+    cancelEditPost(); cancelEditReply();
     talkStore.replaceTalk(null);
     try { localStorage.removeItem(STORAGE_KEY); localStorage.removeItem(TALK_DRAFTS_KEY); } catch {}
   }
@@ -3111,6 +3160,7 @@ function App() {
                   background: "transparent", color: "#00000077", cursor: "pointer", fontFamily: "inherit",
                 }}>＋ 選択肢を追加</button>
               )}
+              {pollShort && <div style={{ fontSize: 11, color: "#00000066", marginTop: 8 }}>選択肢を2つ以上入力すると投稿できます。</div>}
             </div>
           )}
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 8 }}>
@@ -3134,11 +3184,11 @@ function App() {
                 background: "transparent", color: activeAlter.color,
                 fontWeight: 600, fontSize: 13, cursor: "pointer", fontFamily: "inherit",
               }}>交代</button>
-              <button onClick={post} disabled={!draft.trim() && !draftImage && !quoting && !pollEnabled} style={{
+              <button onClick={post} disabled={!canPost} style={{
                 padding: "7px 18px", borderRadius: 20, border: "none",
-                background: (draft.trim() || draftImage || quoting || pollEnabled) ? activeAlter.color : "#00000014",
-                color: (draft.trim() || draftImage || quoting || pollEnabled) ? "#2d2a3a" : "#00000055",
-                fontWeight: 700, fontSize: 13, cursor: (draft.trim() || draftImage || quoting || pollEnabled) ? "pointer" : "default",
+                background: canPost ? activeAlter.color : "#00000014",
+                color: canPost ? "#2d2a3a" : "#00000055",
+                fontWeight: 700, fontSize: 13, cursor: canPost ? "pointer" : "default",
               }}>投稿</button>
             </div>
           </div>
@@ -3160,7 +3210,16 @@ function App() {
                 まだ投稿がありません。
               </div>
             )}
-            {[...posts].sort((a, b) => ((b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)) || (b.ts - a.ts)).map(p => {
+            {[...posts].sort((a, b) => ((b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)) || (b.ts - a.ts)).map(p => (
+              <Frozen key={p.id} deps={[
+                p, alters, activeAlterId, postMenuOpenId === p.id,
+                editingSwitchId === p.id ? switchTsDraft : null,
+                editingPostId === p.id ? editPostDraft : null, editingPostId === p.id ? editPostTags : null, editingPostId === p.id ? editPostImage : null,
+                replyingTo === p.id ? replyDraft : null, replyingTo === p.id ? replyAlterId : null,
+                (p.replies || []).some(r => replyMenuOpenKey === `${p.id}-${r.id}`) ? replyMenuOpenKey : null,
+                (p.replies || []).some(r => editingReplyKey === `${p.id}-${r.id}`) ? editingReplyKey + editReplyDraft : null,
+                editingPostId === p.id, editingSwitchId === p.id, replyingTo === p.id,
+              ]} render={() => {
               const alter = alters.find(a => a.id === p.alterId) || { name: p.alterName, color: p.alterColor, emoji: p.alterEmoji };
               if (p.isSwitch) {
                 const isEditingTime = editingSwitchId === p.id;
@@ -3354,11 +3413,11 @@ function App() {
                               padding: "6px 14px", borderRadius: 16, border: "1px solid #00000014",
                               background: "transparent", color: "#00000077", fontSize: 12, cursor: "pointer", fontFamily: "inherit",
                             }}>キャンセル</button>
-                            <button onClick={saveEditPost} disabled={!editPostDraft.trim() && !editPostImage} style={{
+                            <button onClick={saveEditPost} disabled={!canSavePost(p)} style={{
                               padding: "6px 14px", borderRadius: 16, border: "none",
-                              background: (editPostDraft.trim() || editPostImage) ? "#e6e6e6" : "#00000014",
+                              background: canSavePost(p) ? "#e6e6e6" : "#00000014",
                               color: "#2d2a3a", fontWeight: 700, fontSize: 12,
-                              cursor: (editPostDraft.trim() || editPostImage) ? "pointer" : "default", fontFamily: "inherit",
+                              cursor: canSavePost(p) ? "pointer" : "default", fontFamily: "inherit",
                             }}>保存</button>
                           </div>
                         </div>
@@ -3521,7 +3580,8 @@ function App() {
                   </div>
                 </div>
               );
-            })}
+              }} />
+            ))}
           </div>
         )}
 

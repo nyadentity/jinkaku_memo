@@ -1,5 +1,5 @@
 // App shell cache — bump this string to ship an update.
-const CACHE = "jinkaku-sns-v228";
+const CACHE = "jinkaku-sns-v229";
 // Stable cache for the large CDN libraries. Kept across app updates so React /
 // Babel are downloaded only once, not on every version bump.
 const LIB_CACHE = "jinkaku-libs-v1";
@@ -46,35 +46,36 @@ self.addEventListener("message", e => {
   if (e.data === "skipWaiting") self.skipWaiting();
 });
 
-function isHtmlRequest(req) {
-  if (req.mode === "navigate") return true;
-  const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return false;
-  return url.pathname.endsWith("/") || url.pathname.endsWith("index.html");
+// アプリ本体のURL（このフォルダの / と index.html）だけを対象にする
+function isAppHtml(req) {
+  const url = new URL(req.url), scope = new URL(self.registration.scope);
+  return url.origin === scope.origin && (url.pathname === scope.pathname || url.pathname === scope.pathname + "index.html");
+}
+
+const HTML_WAIT_MS = 3000; // 回線が遅いとき、この時間を過ぎたら控えで起動する
+
+// 新しいHTMLを取りに行く。間に合わなければ控えを返し、届いた分は次回のために控えておく
+async function serveAppHtml(e) {
+  const cache = await caches.open(CACHE);
+  const cached = await cache.match("./index.html");
+  // no-cache: ブラウザ側に残った古いHTMLを使わず、毎回サーバーに新しいものがないか確認する
+  const fresh = new Request(e.request.url, { cache: "no-cache", redirect: "manual", credentials: "same-origin" });
+  const network = fetch(fresh).then(async res => {
+    if (res.status === 200) await cache.put("./index.html", res.clone()).catch(() => {});
+    return res;
+  });
+  if (!cached) return network;
+  e.waitUntil(network.catch(() => {}));
+  const timer = new Promise(r => setTimeout(() => r(null), HTML_WAIT_MS));
+  const res = await Promise.race([network.catch(() => null), timer]);
+  return res && res.status < 500 ? res : cached;
 }
 
 self.addEventListener("fetch", e => {
   const req = e.request;
   if (req.method !== "GET") return;
-
-  // App HTML: NETWORK-FIRST so the newest version loads whenever online.
-  // Falls back to the cached copy only when the network is unavailable.
-  if (isHtmlRequest(req)) {
-    // no-cache: ブラウザ側に残った古いHTMLを使わず、毎回サーバーに新しいものがないか確認する
-    const fresh = new Request(req.url, { cache: "no-cache", redirect: "manual", credentials: "same-origin" });
-    e.respondWith(
-      fetch(fresh)
-        .then(res => {
-          if (res && res.status === 200) {
-            const copy = res.clone();
-            caches.open(CACHE).then(c => c.put("./index.html", copy)).catch(() => {});
-          }
-          return res;
-        })
-        .catch(() => caches.match("./index.html").then(c => c || caches.match(req)))
-    );
-    return;
-  }
+  if (isAppHtml(req)) { e.respondWith(serveAppHtml(e)); return; }
+  if (req.mode === "navigate") return; // 同じフォルダのほかのページには関わらない
 
   // Everything else (CDN libs, icons, manifest): cache-first (fast, no re-download).
   e.respondWith(
