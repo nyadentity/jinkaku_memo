@@ -45,7 +45,7 @@ const { useState, useEffect, useRef } = React;
 
 const STORAGE_KEY = "jinkaku-sns-v1"; // legacy localStorage key (for migration)
 const DRAFT_KEY = "jinkaku-sns-draft"; // localStorage key for in-progress compose + active member
-const APP_VERSION = "3.8"; // user-facing version, shown under 概要; bump on each update
+const APP_VERSION = "4.0"; // user-facing version, shown under 概要; bump on each update
 const LAST_BACKUP_KEY = "jinkaku-sns-last-backup"; // localStorage: timestamp of last file export
 const BACKUP_REMIND_DAYS = 7; // remind to export a backup after this many days
 const PALETTE = ["#a89ce0","#8fbce8","#7fd1bf","#f3a8b8","#f5cf8f","#f3b0d4","#8fd6de","#b3d98f","#f5c19a","#cfa8e0"];
@@ -285,9 +285,9 @@ function useSynced({ value, ready, ops, apply }) {
       if (syncChannel) syncChannel.postMessage(ops.revKey);
       if (st.again) pull();
       else save(); // 保存中に変わった分
-    }).catch(err => {
+    }).catch(() => {
       st.busy = false;
-      setError((err && err.name) || "error");
+      setError(true);
       st.timer = setTimeout(save, 4000);
     });
   }
@@ -329,62 +329,6 @@ function useSynced({ value, ready, ops, apply }) {
     };
   }, []);
   return { error, start };
-}
-
-// ---- 自動保存の控え（1日1回、端末の中に新しい順で3つまで） ----
-const AUTO_INDEX_KEY = "auto:index"; // [{ id, at, rev, members, posts, rooms, msgs }] 新しい順
-const AUTO_KEEP = 3;
-
-// 今日の分がまだ無ければ作る。保存済みの内容を1回の処理の中で丸ごと写すので、途中の状態は残らない
-function makeAutoBackup() {
-  return dbTx("readwrite", store => {
-    const get = (key, next) => { store.get(key).onsuccess = e => next(e.target.result); };
-    get(AUTO_INDEX_KEY, saved => {
-      const list = objs(saved), at = Date.now();
-      if (list[0] && dateKey(list[0].at) === dateKey(at)) return;
-      get(MAIN_REV_KEY, r1 => get(TALK_REV_KEY, r2 => {
-        const rev = `${r1 || 0}/${r2 || 0}`;
-        if (list[0] && list[0].rev === rev) return; // 前回から変わっていない
-        get(IDB_KEY, main => get(TALK_INDEX_KEY, index => {
-          const rooms = objs(index && index.rooms).filter(r => r.id), msgs = {};
-          const posts = objs(main && main.posts), members = objs(main && main.alters);
-          // 中身が空のときは作らない（全消去の後に、残っている控えを空の控えで押し出さないため）
-          if (!posts.length && !members.length && !rooms.length) return;
-          const finish = () => {
-            const id = "auto:" + at;
-            store.put({ main: main || null, talk: index ? { ...index, msgs } : null }, id);
-            const next = [{
-              id, at, rev, members: members.length, posts: posts.length, rooms: rooms.length,
-              msgs: Object.values(msgs).reduce((n, l) => n + l.length, 0),
-            }, ...list];
-            next.slice(AUTO_KEEP).forEach(x => store.delete(x.id)); // 4つ目より古いものは消す
-            store.put(next.slice(0, AUTO_KEEP), AUTO_INDEX_KEY);
-          };
-          let left = rooms.length;
-          if (!left) finish();
-          rooms.forEach(r => get(TALK_ROOM_PREFIX + r.id, l => {
-            msgs[r.id] = Array.isArray(l) ? l : [];
-            if (--left === 0) finish();
-          }));
-        }));
-      }));
-    });
-  });
-}
-function listAutoBackups() {
-  return dbTx("readonly", (store, set) => { store.get(AUTO_INDEX_KEY).onsuccess = e => set(objs(e.target.result)); });
-}
-function readAutoBackup(id) {
-  return dbTx("readonly", (store, set) => { store.get(id).onsuccess = e => set(e.target.result || null); });
-}
-function trimAutoBackups(keep) { // 新しいものからkeep個だけ残す
-  return dbTx("readwrite", store => {
-    store.get(AUTO_INDEX_KEY).onsuccess = e => {
-      const list = objs(e.target.result);
-      list.slice(keep).forEach(x => store.delete(x.id));
-      store.put(list.slice(0, keep), AUTO_INDEX_KEY);
-    };
-  });
 }
 
 // 戻り値: { state, rev }。読めなかったときは例外のまま返す（空のデータで上書きしないため）
@@ -2118,7 +2062,6 @@ function App() {
   const [postMenuOpenId, setPostMenuOpenId] = useState(null);
   const [confirmEmpty, setConfirmEmpty] = useState(false); // ごみ箱を空にする確認
   const [confirmClearAll, setConfirmClearAll] = useState(false);
-  const [clearAuto, setClearAuto] = useState(false); // 全消去で自動保存の控えも消すか
   const [lastBackupAt, setLastBackupAt] = useState(() => {
     try { const v = localStorage.getItem(LAST_BACKUP_KEY); return v ? Number(v) : null; } catch { return null; }
   });
@@ -2221,28 +2164,14 @@ function App() {
     },
   });
   const saveError = mainSync.error || talkStore.saveError;
-  const [autoList, setAutoList] = useState([]);
-  const [autoFailed, setAutoFailed] = useState(false);
-  const refreshAuto = () => listAutoBackups().then(setAutoList).catch(() => {});
   const allReady = loaded && talkStore.status === "ready";
-  useEffect(() => { // 開いたとき・アプリに戻ったときに、今日の控えが無ければ作る
+  useEffect(() => { // v3.7〜3.9の自動バックアップが残した分を消す（機能は廃止）。今のデータを読めたことを確かめてから
     if (!allReady) return;
-    let timer = null;
-    const run = () => {
-      clearTimeout(timer);
-      if (document.visibilityState !== "visible") return;
-      timer = setTimeout(() => { // 起動直後の表示を遅らせないよう、少し待ってから
-        makeAutoBackup().then(() => setAutoFailed(false)).catch(() => setAutoFailed(true)).then(refreshAuto);
-      }, 2000);
-    };
-    refreshAuto();
-    run();
-    document.addEventListener("visibilitychange", run);
-    return () => { clearTimeout(timer); document.removeEventListener("visibilitychange", run); };
+    dbTx("readwrite", store => {
+      const old = IDBKeyRange.bound("auto:", "auto:\uffff");
+      store.count(old).onsuccess = e => { if (e.target.result) store.delete(old); };
+    }).catch(() => {}); // 失敗しても次に開いたときにまた試す
   }, [allReady]);
-  useEffect(() => { // 容量不足で普段の保存ができないときは、最新の1つを残して控えを消し、空きを作る
-    if (saveError === "QuotaExceededError") trimAutoBackups(1).then(refreshAuto).catch(() => {});
-  }, [saveError]);
   useEffect(() => { // 端末の容量が減ったときに、保存データを自動で消さないようブラウザに頼む
     if (loaded && navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   }, [loaded]);
@@ -2926,17 +2855,8 @@ function App() {
     setPendingImport({ raw, data: normalizeState(raw), talk: talkData });
   }
 
-  async function prepareAuto(item) {
-    setImportMessage("");
-    setPendingImport(null);
-    let got = null;
-    try { got = await readAutoBackup(item.id); } catch {}
-    if (!got) { setImportMessage("この控えを読み込めませんでした。今のデータは変わっていません。"); refreshAuto(); return; }
-    setPendingImport({ auto: item, raw: got.main || {}, data: normalizeState(got.main), talk: got.talk ? normalizeTalk(got.talk) : EMPTY_TALK });
-  }
-
   function applyImport() {
-    const { raw, data, talk: talkData, auto } = pendingImport;
+    const { raw, data, talk: talkData } = pendingImport;
     setAlters(data.alters);
     setPosts(data.posts);
     if (Array.isArray(raw.trash)) setTrash(data.trash);
@@ -2949,7 +2869,7 @@ function App() {
       alters.forEach(a => { if (!data.alters.some(b => b.id === a.id)) gone[a.id] = { name: a.name, color: a.color, emoji: a.emoji }; });
       if (Object.keys(gone).length) setTalk(t => ({ ...t, ghosts: { ...t.ghosts, ...gone } }));
     }
-    if (!auto) markBackedUp(); // 端末内の控えは、ファイルへのバックアップには数えない
+    markBackedUp();
     setPendingImport(null);
     setImportMessage(talkData || talkCount === 0 ? "復元しました。" : "復元しました。このファイルにはトークのデータがないため、トークは今のまま残しています。");
   }
@@ -2963,7 +2883,6 @@ function App() {
   }
 
   function clearAllData() {
-    if (clearAuto) trimAutoBackups(0).then(refreshAuto).catch(() => alert("自動保存の控えを消去できませんでした。もう一度お試しください。"));
     setPendingImport(null);
     setImportMessage("");
     setAlters([]);
@@ -3073,22 +2992,6 @@ function App() {
       </React.Fragment>
     );
   }
-
-  const importConfirm = pendingImport && (() => {
-              const count = (a, p, t) => `メンバー${a.length}人・投稿${p.length}件・トーク${t ? `${t.rooms.length}件（発言${Object.values(t.msgs).reduce((n, l) => n + l.length, 0)}件）` : "のデータなし"}`;
-              return (
-                <div role="group" aria-label="復元の確認" style={{ marginTop: 12, border: "1px solid #00000014", borderRadius: 12, padding: "12px 14px", fontSize: 12, color: "#00000077", lineHeight: 1.8 }}>
-                  <div style={{ fontSize: 13, fontWeight: 700, color: "#2d2a3a" }}>{pendingImport.auto ? `${formatDateLabel(dateKey(pendingImport.auto.at))} ${formatTime(pendingImport.auto.at)} の控えに戻しますか？` : "このファイルで置き換えますか？"}</div>
-                  <div>今のデータ：{count(alters, posts, talk)}</div>
-                  <div>{pendingImport.auto ? "控え" : "ファイル"}：{count(pendingImport.data.alters, pendingImport.data.posts, pendingImport.talk)}</div>
-                  <div>今のデータは{pendingImport.auto ? "控え" : "ファイル"}の内容に置き換わり、元に戻せません。{!pendingImport.talk && "トークは今のまま残ります。"}</div>
-                  <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-                    <button onClick={applyImport} style={tkBtnMain}>{pendingImport.auto ? "この控えに戻す" : "置き換える"}</button>
-                    <button onClick={() => setPendingImport(null)} style={tkBtn}>キャンセル</button>
-                  </div>
-                </div>
-              );
-            })();
 
   return (
     <React.Fragment>
@@ -4556,45 +4459,33 @@ function App() {
                   onChange={e => { handleImportFile(e.target.files[0]); e.target.value = ""; }} />
               </label>
             </div>
-            {pendingImport && !pendingImport.auto && importConfirm}
-            {importMessage && <div style={{ marginTop: 10, fontSize: 12, color: "#00000099" }}>{importMessage}</div>}
-
-            <div style={{ marginTop: 28, paddingTop: 18, borderTop: "1px solid #00000010" }}>
-              <div style={{ marginBottom: 6, fontSize: 13, fontWeight: 700, color: "#2d2a3a" }}>自動保存の控え</div>
-              <div style={{ fontSize: 12, color: "#00000066", marginBottom: 10, lineHeight: 1.7 }}>
-                1日1回、アプリを開いたときに、この端末の中に控えを残します。新しいものから3つまで残し、それより古いものは自動で消えます。前回から変更がなければ作りません。機種変更や故障のときは使えないので、ファイルへの保存も続けてください。
-              </div>
-              {autoFailed && <div style={{ fontSize: 12, color: "#b06b6b", marginBottom: 8, lineHeight: 1.7 }}>今日の控えを作れませんでした。端末の空き容量を確認してください。</div>}
-              {autoList.length === 0 && <div style={{ fontSize: 12, color: "#00000055" }}>まだ控えはありません。</div>}
-              {autoList.map(x => (
-                <div key={x.id} style={{ borderBottom: "1px solid #00000006", padding: "10px 0" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontSize: 13, color: "#2d2a3a" }}>{formatDateLabel(dateKey(x.at))} {formatTime(x.at)}</div>
-                      <div style={{ fontSize: 11, color: "#00000055", marginTop: 2 }}>メンバー{x.members}人・投稿{x.posts}件・トーク{x.rooms}件（発言{x.msgs}件）</div>
-                    </div>
-                    <button onClick={() => prepareAuto(x)} aria-label={`${formatDateLabel(dateKey(x.at))}の控えに戻す`} style={{ ...tkBtn, flexShrink: 0 }}>戻す</button>
+            {pendingImport && (() => {
+              const count = (a, p, t) => `メンバー${a.length}人・投稿${p.length}件・トーク${t ? `${t.rooms.length}件（発言${Object.values(t.msgs).reduce((n, l) => n + l.length, 0)}件）` : "のデータなし"}`;
+              return (
+                <div role="group" aria-label="復元の確認" style={{ marginTop: 12, border: "1px solid #00000014", borderRadius: 12, padding: "12px 14px", fontSize: 12, color: "#00000077", lineHeight: 1.8 }}>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: "#2d2a3a" }}>このファイルで置き換えますか？</div>
+                  <div>今のデータ：{count(alters, posts, talk)}</div>
+                  <div>ファイル：{count(pendingImport.data.alters, pendingImport.data.posts, pendingImport.talk)}</div>
+                  <div>今のデータはファイルの内容に置き換わり、元に戻せません。{!pendingImport.talk && "トークは今のまま残ります。"}</div>
+                  <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                    <button onClick={applyImport} style={tkBtnMain}>置き換える</button>
+                    <button onClick={() => setPendingImport(null)} style={tkBtn}>キャンセル</button>
                   </div>
-                  {pendingImport && pendingImport.auto && pendingImport.auto.id === x.id && importConfirm}
                 </div>
-              ))}
-            </div>
+              );
+            })()}
+            {importMessage && <div style={{ marginTop: 10, fontSize: 12, color: "#00000099" }}>{importMessage}</div>}
 
             <div style={{ marginTop: 28, paddingTop: 18, borderTop: "1px solid #00000010" }}>
               <div style={{ marginBottom: 6, fontSize: 13, fontWeight: 700, color: "#2d2a3a" }}>すべてのデータを消去</div>
               <div style={{ fontSize: 12, color: "#00000066", marginBottom: 10, lineHeight: 1.7 }}>
-                バージョンの更新がうまく反映されない場合などに、リセット用としてお使いください。投稿・トーク・メンバー情報がすべて削除されます。実行前に上の「ファイルとして保存」をしておくと安心です。
+                バージョンの更新がうまく反映されない場合などに、リセット用としてお使いください。投稿・トーク・メンバー情報がすべて削除され、元に戻せません。実行前に上の「ファイルとして保存」をしておくと安心です。
               </div>
               {confirmClearAll ? (
                 <div style={{ border: "1px solid #e0a0a0", borderRadius: 12, padding: "12px 14px" }}>
                   <div style={{ fontSize: 12, color: "#c06060", marginBottom: 10, lineHeight: 1.7 }}>
-                    本当にすべてのデータを消去しますか？{clearAuto || autoList.length === 0 ? "この操作は取り消せません。" : "自動保存の控えは残ります。控えを作った後の内容は戻せません。"}
+                    本当にすべてのデータを消去しますか？この操作は取り消せません。
                   </div>
-                  {autoList.length > 0 && (
-                    <button onClick={() => setClearAuto(v => !v)} aria-pressed={clearAuto} style={{
-                      display: "flex", alignItems: "center", gap: 8, border: "none", background: "transparent", padding: "0 0 12px", fontSize: 12, color: "#2d2a3a", cursor: "pointer", fontFamily: "inherit",
-                    }}><CheckMark on={clearAuto} />自動保存の控えも消す</button>
-                  )}
                   <div style={{ display: "flex", gap: 8 }}>
                     <button onClick={() => setConfirmClearAll(false)} style={{
                       padding: "8px 16px", borderRadius: 12, border: "1px solid #00000014",
@@ -4609,7 +4500,7 @@ function App() {
                   </div>
                 </div>
               ) : (
-                <button onClick={() => { setClearAuto(false); setConfirmClearAll(true); }} style={{
+                <button onClick={() => setConfirmClearAll(true)} style={{
                   padding: "8px 16px", borderRadius: 12, border: "1px solid #e0a0a0",
                   background: "transparent", color: "#c06060", fontWeight: 600, fontSize: 13,
                   cursor: "pointer", fontFamily: "inherit",
@@ -4624,7 +4515,6 @@ function App() {
                 テキストのみの投稿：1万件で約2〜5MB程度<br />
                 画像つきの投稿：1,000枚で約30〜80MB程度<br />
                 ※動画は容量が大きいため、対応していません。<br />
-                ※自動保存の控えを3つ残すため、実際の使用量は最大で約4倍になります。<br />
                 いずれも端末の空き容量の範囲で保存できます。
               </div>
             </div>
