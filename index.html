@@ -45,7 +45,7 @@ const { useState, useEffect, useRef } = React;
 
 const STORAGE_KEY = "jinkaku-sns-v1"; // legacy localStorage key (for migration)
 const DRAFT_KEY = "jinkaku-sns-draft"; // localStorage key for in-progress compose + active member
-const APP_VERSION = "3.7"; // user-facing version, shown under 概要; bump on each update
+const APP_VERSION = "3.8"; // user-facing version, shown under 概要; bump on each update
 const LAST_BACKUP_KEY = "jinkaku-sns-last-backup"; // localStorage: timestamp of last file export
 const BACKUP_REMIND_DAYS = 7; // remind to export a backup after this many days
 const PALETTE = ["#a89ce0","#8fbce8","#7fd1bf","#f3a8b8","#f5cf8f","#f3b0d4","#8fd6de","#b3d98f","#f5c19a","#cfa8e0"];
@@ -92,6 +92,7 @@ function openDB() {
     };
     req.onsuccess = () => {
       const db = req.result;
+      if (_dbPromise !== p) { db.close(); reject(new Error("stale")); return; } // 待つのをやめた後に届いた接続は使わない
       db.onclose = () => { if (_db === db) { _db = null; _dbPromise = null; } };
       db.onversionchange = dropDB;
       _db = db;
@@ -116,17 +117,31 @@ async function withDbRetry(fn) {
   }
 }
 
+const DB_WAIT_MS = 20000; // DBからこの時間返事がなければ失敗とみなし、つなぎ直す
+const DB_WRITE_WAIT_MS = 60000; // 書き込みは量が多いと時間がかかるため長めに待つ
+function withLimit(p, ms, onLimit) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => { try { onLimit && onLimit(); } catch {} reject(new Error("timeout")); }, ms);
+    p.then(v => { clearTimeout(t); resolve(v); }, err => { clearTimeout(t); reject(err); });
+  });
+}
+
 // 1回の読み書き。書き込みが確定したときだけ成功とし、中断（容量不足など）は失敗として返す
 function dbTx(mode, run) {
-  const go = db => new Promise((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, mode);
+  const go = (db, job) => new Promise((resolve, reject) => {
+    if (job.off) { reject(new Error("stale")); return; }
+    const tx = job.tx = db.transaction(IDB_STORE, mode);
     let result;
     tx.oncomplete = () => resolve(result);
     tx.onerror = tx.onabort = () => reject(tx.error || new Error("aborted"));
     try { run(tx.objectStore(IDB_STORE), v => { result = v; }); }
     catch (err) { try { tx.abort(); } catch {} reject(err); }
   });
-  return withDbRetry(() => (_db ? go(_db) : openDB().then(go)));
+  return withDbRetry(() => {
+    const job = { off: false, tx: null };
+    return withLimit(_db ? go(_db, job) : openDB().then(db => go(db, job)), mode === "readonly" ? DB_WAIT_MS : DB_WRITE_WAIT_MS,
+      () => { job.off = true; if (job.tx) job.tx.abort(); });
+  });
 }
 
 // ---- 読み込んだデータの形を整える（壊れた項目があっても画面が開けるように） ----
@@ -208,6 +223,7 @@ const trashKey = t => t.type === "member" ? "m:" + t.member.id : t.type === "rep
 const MAIN_FIELDS = ["alters", "posts", "statsOrder", "trash", "menu"];
 const MAIN_OPS = {
   revKey: MAIN_REV_KEY,
+  blank: () => normalizeState(null),
   same: (a, b) => a === b || (!!a && !!b && MAIN_FIELDS.every(f => a[f] === b[f])),
   read: (store, done) => { store.get(IDB_KEY).onsuccess = e => done(normalizeState(e.target.result)); },
   write: (store, prev, next) => { store.put(next, IDB_KEY); },
@@ -227,7 +243,7 @@ const syncChannel = "BroadcastChannel" in window ? new BroadcastChannel("jinkaku
 // 画面の内容(value)とDBを一致させる。変更はすぐ保存し、失敗したら知らせて再試行する
 function useSynced({ value, ready, ops, apply }) {
   const [error, setError] = useState(false);
-  const st = useRef({ synced: null, rev: 0, busy: false, timer: null }).current;
+  const st = useRef({ synced: null, rev: 0, busy: false, again: false, timer: null }).current;
   const now = useRef(null);
   now.current = { value, ready, apply };
 
@@ -242,8 +258,15 @@ function useSynced({ value, ready, ops, apply }) {
     dbTx("readwrite", (store, set) => {
       store.get(ops.revKey).onsuccess = e => {
         const cur = e.target.result || 0;
-        const finish = final => { store.put(cur + 1, ops.revKey); set({ final, rev: cur + 1 }); };
-        if (cur === st.rev) { ops.write(store, base, mine); finish(mine); }
+        const nextRev = Math.max(cur, st.rev) + 1;
+        const finish = final => { store.put(nextRev, ops.revKey); set({ final, rev: nextRev }); };
+        // 番号が戻っている＝表示中に保存領域が消された。画面の内容を全部書き戻し、消えた後に書かれた分とは合わせる
+        if (cur < st.rev) ops.read(store, theirs => {
+          const final = ops.merge(ops.blank(), mine, theirs);
+          ops.write(store, ops.blank(), final);
+          finish(final);
+        });
+        else if (cur === st.rev) { ops.write(store, base, mine); finish(mine); }
         else ops.read(store, theirs => { // ほかの画面が先に保存していた
           const final = ops.merge(base, mine, theirs);
           ops.write(store, theirs, final);
@@ -260,7 +283,8 @@ function useSynced({ value, ready, ops, apply }) {
         setValue(ops.same(cur, mine) ? final : ops.merge(mine, cur, final));
       }
       if (syncChannel) syncChannel.postMessage(ops.revKey);
-      save(); // 保存中に変わった分
+      if (st.again) pull();
+      else save(); // 保存中に変わった分
     }).catch(err => {
       st.busy = false;
       setError((err && err.name) || "error");
@@ -269,21 +293,25 @@ function useSynced({ value, ready, ops, apply }) {
   }
 
   function pull() { // ほかの画面の保存を取り込む
-    if (!now.current.ready || st.busy) return;
+    if (!now.current.ready) return;
+    if (st.busy) { st.again = true; return; } // 終わってから取り込む
+    st.again = false;
     if (!ops.same(now.current.value, st.synced)) { save(); return; }
     st.busy = true;
     dbTx("readonly", (store, set) => {
       store.get(ops.revKey).onsuccess = e => {
         const rev = e.target.result || 0;
-        if (rev !== st.rev) ops.read(store, v => set({ v, rev }));
+        if (rev < st.rev) set({ lost: true });
+        else if (rev !== st.rev) ops.read(store, v => set({ v, rev }));
       };
     }).then(x => {
       if (!x) return;
+      if (x.lost) { st.synced = ops.blank(); return; } // 消えていた分は、この後のsaveで書き戻す
       const base = st.synced, cur = now.current.value;
       st.synced = x.v;
       st.rev = x.rev;
       setValue(ops.same(cur, base) ? x.v : ops.merge(base, cur, x.v));
-    }).catch(() => {}).then(() => { st.busy = false; save(); });
+    }).catch(() => {}).then(() => { st.busy = false; if (st.again) pull(); else save(); });
   }
 
   useEffect(() => { save(); }, [value, ready]);
@@ -730,6 +758,7 @@ function readTalk(store, done) {
 const talkTrashKey = t => (t.type === "room" ? "room:" + t.room.id : "msg:" + t.msg.id) + ":" + t.deletedAt;
 const TALK_OPS = {
   revKey: TALK_REV_KEY,
+  blank: () => ({ rooms: [], ghosts: {}, trash: [], msgs: {} }),
   same: (a, b) => a === b || (!!a && !!b && a.rooms === b.rooms && a.msgs === b.msgs && a.ghosts === b.ghosts && a.trash === b.trash),
   read: readTalk,
   write: (store, prev, next) => { // 変更のあったルームだけ書き込む
@@ -754,6 +783,7 @@ function useTalkStore() {
   const [status, setStatus] = useState("loading"); // loading | ready | error
   const sync = useSynced({ value: talk, ready: status === "ready", ops: TALK_OPS, apply: setTalk });
 
+  const replaced = useRef(false); // 読み終わる前に置き換えたら、後から届いた古い内容は使わない
   useEffect(() => {
     let cancelled = false;
     dbTx("readonly", (store, set) => {
@@ -762,16 +792,23 @@ function useTalkStore() {
       store.get(TALK_REV_KEY).onsuccess = e => { o.rev = e.target.result || 0; };
       readTalk(store, t => { o.talk = t; });
     }).then(o => {
-      if (cancelled) return;
+      if (cancelled || replaced.current) return;
       sync.start(o.talk, o.rev);
       setTalk(o.talk);
       setStatus("ready");
-    }).catch(() => { if (!cancelled) setStatus("error"); }); // 読めなかったときは保存もしない（上書き防止）
+    }).catch(() => { if (!cancelled && !replaced.current) setStatus("error"); }); // 読めなかったときは保存もしない（上書き防止）
     return () => { cancelled = true; };
   }, []);
 
   function replaceTalk(data) { // data: normalizeTalk済みの内容、またはnull（全消去）
-    if (status === "error") sync.start(EMPTY_TALK, 0);
+    if (status !== "ready" && !replaced.current) {
+      replaced.current = true;
+      sync.start(EMPTY_TALK, 0);
+      if (!data) dbTx("readwrite", store => {
+        store.delete(TALK_INDEX_KEY);
+        store.delete(IDBKeyRange.bound(TALK_ROOM_PREFIX, TALK_ROOM_PREFIX + "\uffff"));
+      }).catch(() => alert("トークのデータを消去できませんでした。アプリを開き直して、もう一度お試しください。"));
+    }
     setTalk(data || EMPTY_TALK);
     setStatus("ready");
   }
@@ -976,14 +1013,14 @@ function TalkSheet({ title, onClose, children }) {
   );
 }
 
-function ConfirmDelete({ onDelete, onClose }) {
+function ConfirmDelete({ onDelete, onClose, note = "ごみ箱に移動します" }) {
   return (
     <div onClick={onClose} style={{
       position: "fixed", inset: 0, background: "#00000066", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 24,
     }}>
       <div role="alertdialog" aria-label="削除の確認" onClick={e => e.stopPropagation()} style={{ background: "#fbfaf8", borderRadius: 18, padding: "22px 18px 18px", width: "100%", maxWidth: 280, textAlign: "center" }}>
         <div style={{ fontSize: 14, fontWeight: 700, color: "#2d2a3a", marginBottom: 6 }}>削除しますか？</div>
-        <div style={{ fontSize: 12, color: "#00000066", marginBottom: 18 }}>ごみ箱に移動します</div>
+        <div style={{ fontSize: 12, color: "#00000066", marginBottom: 18 }}>{note}</div>
         <div style={{ display: "flex", justifyContent: "center", gap: 8 }}>
           <button onClick={onDelete} style={tkBtnMain}>削除</button>
           <button onClick={onClose} style={tkBtn}>キャンセル</button>
@@ -1092,9 +1129,14 @@ function SpeakerStrip({ list, activeId, onPick, extra }) {
 
 function readDrafts() { try { return JSON.parse(localStorage.getItem(TALK_DRAFTS_KEY) || "{}") || {}; } catch { return {}; } }
 
+const heldImages = {}; // 送信前の画像。ルームを出入りしても残す（アプリを閉じると消える）
+const DISCARD_TEXT = "書きかけの内容があります。破棄して続けますか？";
+const askDiscard = (dirty, close) => () => { if (!dirty || window.confirm(DISCARD_TEXT)) close(); };
+
 function TalkComposer({ room, speakers, speaker, onSpeaker, onSend, onMembers, note, onNoteClose, kb, focusKey }) {
   const [text, setText] = useState(() => readDrafts()[room.id] || "");
-  const [img, setImg] = useState(null); // { src, w, h }
+  const [img, setImg] = useState(() => heldImages[room.id] || null); // { src, w, h }
+  useEffect(() => { if (img) heldImages[room.id] = img; else delete heldImages[room.id]; }, [img]);
   const ta = useRef(null);
   React.useLayoutEffect(() => {
     const el = ta.current;
@@ -1174,8 +1216,9 @@ function TalkEditSheet({ m, speakers, onSave, onDelete, onClose }) {
   const tsChanged = ts !== origTs;
   const parsed = parseLocalInput(ts);
   const can = (text.trim() || img) && !isNaN(parsed);
+  const dirty = tsChanged || alterId !== m.alterId || text !== (m.text || "") || (img ? img.src : null) !== (m.image || null);
   return (
-    <TalkSheet title="発言を編集" onClose={onClose}>
+    <TalkSheet title="発言を編集" onClose={askDiscard(dirty, onClose)}>
       <div style={{ ...tkLabel, margin: "4px 0 2px" }}>話者</div>
       <div style={{ margin: "0 -16px" }}><SpeakerStrip list={speakers} activeId={alterId} onPick={setAlterId} /></div>
       <div style={tkLabel}>本文</div>
@@ -1217,7 +1260,7 @@ function TalkRoomSheet({ room, isNew, alters, onSave, onDelete, onClose }) {
   const toggle = (key, id) => setF(p => ({ ...p, [key]: p[key].includes(id) ? p[key].filter(x => x !== id) : [...p[key], id] }));
   const members = alters.filter(a => f.memberIds.includes(a.id));
   return (
-    <TalkSheet title={isNew ? "新しいトーク" : "トークの設定"} onClose={onClose}>
+    <TalkSheet title={isNew ? "新しいトーク" : "トークの設定"} onClose={askDiscard(f !== room && JSON.stringify(f) !== JSON.stringify(room), onClose)}>
       <div style={{ display: "flex", gap: 6 }}>
         <button onClick={() => setTab("members")} style={tkChip(tab === "members")}>名前と参加者</button>
         <button onClick={() => setTab("look")} style={tkChip(tab === "look")}>見た目</button>
@@ -1516,25 +1559,28 @@ function TalkExportSheet({ room, title, msgs, range, byId, onPickRange, onClearR
   const list = range ? msgs.slice(range[0], range[1] + 1) : msgs;
   const urls = useRef([]);
   const drop = () => { urls.current.forEach(u => URL.revokeObjectURL(u)); urls.current = []; };
-  useEffect(() => { drop(); setResult(null); }, [withTitle, kind]);
-  useEffect(() => drop, []);
+  const job = useRef(0); // 作成中に条件が変わったら、その結果は使わない
+  useEffect(() => { job.current++; drop(); setResult(null); setBusy(false); }, [withTitle, kind, range && range[0], range && range[1]]);
+  useEffect(() => () => { job.current++; drop(); }, []);
   const d = new Date(), pad = n => String(n).padStart(2, "0");
   const base = `talk-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
   const text = kind === "text" ? talkToText({ list, byId, format, withTime, title: withTitle ? title : "" }) : "";
 
   async function make() {
+    const id = ++job.current;
     setBusy(true); setResult(null); drop();
     try {
       const liveById = {};
       msgs.forEach(m => { liveById[m.id] = m; });
       const r = await renderTalkImages({ room, title: withTitle ? title : "", list, byId, liveById });
+      if (id !== job.current) return;
       if (r.tooMany) setResult({ error: `${r.tooMany}枚になります。40枚以内になるように範囲を選んでください。` });
       else {
         const files = r.blobs.map((b, i) => new File([b], `${base}-${pad(i + 1)}.${r.ext}`, { type: r.type }));
         urls.current = r.blobs.map(b => URL.createObjectURL(b));
         setResult({ files, urls: urls.current });
       }
-    } catch { setResult({ error: "画像を作れませんでした。範囲を短くしてもう一度お試しください。" }); }
+    } catch { if (id !== job.current) return; setResult({ error: "画像を作れませんでした。範囲を短くしてもう一度お試しください。" }); }
     setBusy(false);
   }
   async function copy() {
@@ -1964,10 +2010,13 @@ function TalkTrash({ store, alters, fmtExpire }) {
   const restore = entry => setTalk(t => {
     const trash = t.trash.filter(x => x !== entry);
     if (entry.type === "room") {
-      return { ...t, trash, rooms: [...t.rooms, entry.room], msgs: { ...t.msgs, [entry.room.id]: entry.msgs } };
+      const id = entry.room.id;
+      if (t.rooms.some(r => r.id === id)) return { ...t, trash, msgs: { ...t.msgs, [id]: mergeById([], t.msgs[id] || [], entry.msgs) } };
+      return { ...t, trash, rooms: [...t.rooms, entry.room], msgs: { ...t.msgs, [id]: entry.msgs } };
     }
     const list = t.msgs[entry.roomId];
     if (!list) return t;
+    if (list.some(m => m.id === entry.msg.id)) return { ...t, trash };
     const n = [...list];
     const at = entry.prevId ? n.findIndex(m => m.id === entry.prevId) : -1;
     if (entry.prevId && at < 0) { // 直前の発言がもう無いときは時刻の位置へ
@@ -2067,6 +2116,7 @@ function App() {
   const [editPostTags, setEditPostTags] = useState("");
   const [editPostImage, setEditPostImage] = useState(null);
   const [postMenuOpenId, setPostMenuOpenId] = useState(null);
+  const [confirmEmpty, setConfirmEmpty] = useState(false); // ごみ箱を空にする確認
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [clearAuto, setClearAuto] = useState(false); // 全消去で自動保存の控えも消すか
   const [lastBackupAt, setLastBackupAt] = useState(() => {
@@ -2084,6 +2134,8 @@ function App() {
   const [importMessage, setImportMessage] = useState("");
   const [pendingImport, setPendingImport] = useState(null); // 確認待ちの復元データ
   const [updateReady, setUpdateReady] = useState(false);
+  const unsaved = useRef({}); // 書きかけのものがあるか（投稿・返信・メンバーの編集）
+  const discardOk = dirty => !dirty || window.confirm(DISCARD_TEXT);
   useEffect(() => {
     const on = () => setUpdateReady(true);
     window.addEventListener("jinkaku-update", on);
@@ -2217,6 +2269,9 @@ function App() {
         if (saved.draft) setDraft(saved.draft);
         if (saved.draftTags) setDraftTags(saved.draftTags);
         if (saved.draftImage) setDraftImage(saved.draftImage);
+        if (isObj(saved.quoting)) setQuoting(cleanPost({ quoteOf: saved.quoting }).quoteOf);
+        if (saved.pollEnabled) setPollEnabled(true);
+        if (Array.isArray(saved.pollOptions) && saved.pollOptions.length >= 2) setPollOptions(saved.pollOptions.map(asText));
       }
       setLoaded(true);
     }).catch(() => { if (!cancelled) setLoadError(true); }); // loadedをfalseのままにして、保存を止める
@@ -2226,14 +2281,17 @@ function App() {
   // Persist draft + active member so nothing is lost when leaving the app
   useEffect(() => {
     if (!loaded) return;
+    const text = { activeAlterId, draft, draftTags, pollEnabled, pollOptions };
+    const put = o => localStorage.setItem(DRAFT_KEY, JSON.stringify(o));
     try {
-      if (draft || draftTags || draftImage || activeAlterId) {
-        localStorage.setItem(DRAFT_KEY, JSON.stringify({ activeAlterId, draft, draftTags, draftImage }));
+      if (draft || draftTags || draftImage || quoting || pollEnabled || activeAlterId) {
+        try { put({ ...text, draftImage, quoting }); }
+        catch { put({ ...text, quoting: quoting && { ...quoting, image: null } }); }
       } else {
         localStorage.removeItem(DRAFT_KEY);
       }
     } catch {}
-  }, [draft, draftTags, draftImage, activeAlterId, loaded]);
+  }, [draft, draftTags, draftImage, quoting, pollEnabled, pollOptions, activeAlterId, loaded]);
 
   // Purge trash items older than 1 day (checked when trash changes)
   useEffect(() => {
@@ -2274,6 +2332,16 @@ function App() {
 
   const activeAlter = alters.find(a => a.id === activeAlterId) || null;
   const replyAlter = alters.find(a => a.id === replyAlterId) || null;
+  {
+    const p = editingPostId && posts.find(x => x.id === editingPostId), a = editingId && alters.find(x => x.id === editingId);
+    const r = editingReplyKey && posts.flatMap(x => (x.replies || []).map(y => [`${x.id}-${y.id}`, y])).find(x => x[0] === editingReplyKey);
+    unsaved.current = {
+      post: !!p && (editPostDraft !== p.content || editPostTags !== (p.tags || []).join(" ") || editPostImage !== (p.image || null)),
+      reply: !!replyingTo && !!replyDraft.trim(),
+      editReply: !!r && editReplyDraft !== r[1].content,
+      member: !!a && !!editForm && ["name", "color", "emoji", "bio", "image"].some(k => (editForm[k] || "") !== (a[k] || "")),
+    };
+  }
 
   const talkCount = Object.values(talk.msgs).reduce((n, l) => n + l.length, 0);
 
@@ -2319,7 +2387,7 @@ function App() {
 
   // Year options for the calendar selector: span post years + current + a small margin
   const nowYear = new Date().getFullYear();
-  const postYears = Array.from(new Set(calendarEntries.map(e => new Date(e.ts).getFullYear())));
+  const postYears = Array.from(new Set(calendarEntries.map(e => new Date(e.ts).getFullYear()))).filter(y => Math.abs(y - nowYear) <= 100);
   const minYear = Math.min(nowYear, calendarMonth.y, ...(postYears.length ? postYears : [nowYear]));
   const maxYear = Math.max(nowYear, calendarMonth.y, ...(postYears.length ? postYears : [nowYear]));
   const calendarYears = [];
@@ -2384,7 +2452,7 @@ function App() {
   const canPost = !!activeAlter && !pollShort && !!(draft.trim() || draftImage || quoting || pollEnabled);
   function post() {
     if (!canPost) return;
-    const tags = draftTags.split(/[,\s、]+/).map(t => t.trim()).filter(Boolean);
+    const tags = draftTags.split(/[,\s、]+/).map(t => t.trim()).filter((t, i, a) => t && a.indexOf(t) === i);
     const newPost = {
       id: uid(),
       alterId: activeAlter.id,
@@ -2615,6 +2683,8 @@ function App() {
   }
 
   function startEditPost(p) {
+    setPostMenuOpenId(null);
+    if (!discardOk(unsaved.current.post || unsaved.current.reply)) return;
     setEditingPostId(p.id);
     setEditPostDraft(p.content);
     setEditPostTags((p.tags || []).join(" "));
@@ -2637,7 +2707,7 @@ function App() {
   function saveEditPost() {
     const target = posts.find(p => p.id === editingPostId);
     if (!canSavePost(target)) return;
-    const tags = editPostTags.split(/[,\s、]+/).map(t => t.trim()).filter(Boolean);
+    const tags = editPostTags.split(/[,\s、]+/).map(t => t.trim()).filter((t, i, a) => t && a.indexOf(t) === i);
     setPosts(prev => prev.map(p => p.id === editingPostId
       ? { ...p, content: editPostDraft.trim(), tags, image: editPostImage || null }
       : p));
@@ -2649,6 +2719,7 @@ function App() {
       setReplyingTo(null);
       setReplyDraft("");
     } else {
+      if (!discardOk(unsaved.current.reply)) return;
       setReplyingTo(postId);
       setReplyDraft("");
       setReplyAlterId(activeAlterId);
@@ -2693,6 +2764,8 @@ function App() {
   }
 
   function startEditReply(postId, r) {
+    setReplyMenuOpenKey(null);
+    if (!discardOk(unsaved.current.editReply)) return;
     setEditingReplyKey(`${postId}-${r.id}`);
     setEditReplyDraft(r.content);
     setReplyMenuOpenKey(null);
@@ -2712,6 +2785,7 @@ function App() {
   }
 
   function startEdit(alter) {
+    if (!discardOk(unsaved.current.member)) return;
     setEditingId(alter.id);
     setEditForm({ ...alter });
   }
@@ -2784,6 +2858,11 @@ function App() {
     if (!activeAlterId) setActiveAlterId(newAlter.id);
     setAddForm({ name: "", emoji: "", color: "#c4b5fd", bio: "" });
     setShowAdd(false);
+  }
+
+  function reloadApp() {
+    if (saveError && !window.confirm("最新の内容をまだ保存できていません。更新すると失われます。続けますか？")) return;
+    if (discardOk(Object.values(unsaved.current).some(Boolean))) window.location.reload();
   }
 
   function markBackedUp() {
@@ -2865,6 +2944,11 @@ function App() {
     if (Array.isArray(raw.statsOrder)) setStatsOrder(data.statsOrder);
     setActiveAlterId(data.alters[0] ? data.alters[0].id : null);
     if (talkData) talkStore.replaceTalk(talkData);
+    else if (talkStore.status === "ready") { // 残すトークの発言者がいなくなる場合は、名前と色を控えておく
+      const gone = {};
+      alters.forEach(a => { if (!data.alters.some(b => b.id === a.id)) gone[a.id] = { name: a.name, color: a.color, emoji: a.emoji }; });
+      if (Object.keys(gone).length) setTalk(t => ({ ...t, ghosts: { ...t.ghosts, ...gone } }));
+    }
     if (!auto) markBackedUp(); // 端末内の控えは、ファイルへのバックアップには数えない
     setPendingImport(null);
     setImportMessage(talkData || talkCount === 0 ? "復元しました。" : "復元しました。このファイルにはトークのデータがないため、トークは今のまま残しています。");
@@ -2879,7 +2963,7 @@ function App() {
   }
 
   function clearAllData() {
-    if (clearAuto) trimAutoBackups(0).then(refreshAuto).catch(() => {});
+    if (clearAuto) trimAutoBackups(0).then(refreshAuto).catch(() => alert("自動保存の控えを消去できませんでした。もう一度お試しください。"));
     setPendingImport(null);
     setImportMessage("");
     setAlters([]);
@@ -2894,6 +2978,7 @@ function App() {
     cancelEditPost(); cancelEditReply();
     talkStore.replaceTalk(null);
     try { localStorage.removeItem(STORAGE_KEY); localStorage.removeItem(TALK_DRAFTS_KEY); } catch {}
+    Object.keys(heldImages).forEach(k => delete heldImages[k]);
   }
 
   const inputStyle = {
@@ -2965,7 +3050,7 @@ function App() {
 
         <div style={{ marginBottom: 14, opacity: form.image ? 0.4 : 1 }}>
           <div style={{ fontSize: 12, color: "#00000066", marginBottom: 6 }}>アイコン（絵文字・文字を自由入力）{form.image && "／画像が優先されます"}</div>
-          <input value={form.emoji} onChange={e => setForm(f => ({ ...f, emoji: e.target.value.slice(0, 4) }))}
+          <input value={form.emoji} onChange={e => setForm(f => ({ ...f, emoji: graphemes(e.target.value).slice(0, 4).join("") }))}
             style={inputStyle} />
         </div>
 
@@ -3015,6 +3100,9 @@ function App() {
         />
       )}
       <TalkLayer store={talkStore} alters={alters} byId={talkById} open={talkOpen} setOpen={setTalkOpen} sheet={talkSheet} setSheet={setTalkSheet} saveNote={saveError ? <SaveErrorNote onBackup={downloadBackup} /> : null} />
+      {confirmEmpty && (
+        <ConfirmDelete note="中身をすべて消します。元に戻せません" onClose={() => setConfirmEmpty(false)} onDelete={() => { emptyTrash(); setConfirmEmpty(false); }} />
+      )}
       {confirmDeleteReply && (
         <ConfirmDelete onClose={() => setConfirmDeleteReply(null)} onDelete={() => {
           deleteReply(confirmDeleteReply.postId, confirmDeleteReply.replyId);
@@ -3140,7 +3228,7 @@ function App() {
           display: "flex", alignItems: "center", gap: 10,
         }}>
           <div style={{ flex: 1, fontSize: 12, color: "#00000077", lineHeight: 1.6 }}>新しいバージョンがあります。入力中のものがあれば、保存してから更新してください。</div>
-          <button onClick={() => window.location.reload()} style={{ ...tkBtnMain, flexShrink: 0 }}>更新</button>
+          <button onClick={reloadApp} style={{ ...tkBtnMain, flexShrink: 0 }}>更新</button>
           <button onClick={() => setUpdateReady(false)} aria-label="更新の案内を閉じる" style={{
             flexShrink: 0, background: "transparent", border: "none", color: "#00000033",
             fontSize: 16, cursor: "pointer", padding: "0 2px", lineHeight: 1,
@@ -4032,7 +4120,7 @@ function App() {
             )}
             {trash.length + talk.trash.length > 0 && (
               <div style={{ textAlign: "right", padding: "0 16px 8px" }}>
-                <button onClick={emptyTrash} style={{
+                <button onClick={() => setConfirmEmpty(true)} style={{
                   border: "1px solid #00000014", background: "transparent", color: "#00000066",
                   fontSize: 11, borderRadius: 12, padding: "4px 12px", cursor: "pointer", fontFamily: "inherit",
                 }}>ごみ箱を空にする</button>
@@ -4378,7 +4466,7 @@ function App() {
         {/* Members (view, reorder, add) */}
         {tab === "members" && (
           <div style={{ padding: "8px 16px" }}>
-            <button onClick={() => { setShowAdd(true); setAddForm({ name: "", emoji: "", color: PALETTE[alters.length % PALETTE.length], bio: "" }); window.scrollTo(0, 0); }} style={{
+            <button onClick={() => { setShowAdd(true); if (!showAdd) setAddForm({ name: "", emoji: "", color: PALETTE[alters.length % PALETTE.length], bio: "" }); window.scrollTo(0, 0); }} style={{
               width: "100%", padding: "11px", borderRadius: 12, border: "1px dashed #00000022",
               background: "transparent", color: "#00000088", fontSize: 13, cursor: "pointer",
               fontFamily: "inherit", marginBottom: 8, marginTop: 4,
@@ -4400,7 +4488,7 @@ function App() {
                     <div style={{ fontSize: 11, color: "#00000033", marginTop: 4 }}>{allEntries.filter(e => e.alterId === a.id).length}件の投稿</div>
                   </div>
                   <div style={{ flexShrink: 0 }}>
-                    <button onClick={() => editingId === a.id ? cancelEdit() : startEdit(a)} style={{ ...tkBtn }}>{editingId === a.id ? "閉じる" : "編集"}</button>
+                    <button onClick={() => editingId !== a.id ? startEdit(a) : discardOk(unsaved.current.member) && cancelEdit()} style={{ ...tkBtn }}>{editingId === a.id ? "閉じる" : "編集"}</button>
                   </div>
                 </div>
                 {editingId === a.id && editForm && (

@@ -1,5 +1,5 @@
 // App shell cache — bump this string to ship an update.
-const CACHE = "jinkaku-sns-v230";
+const CACHE = "jinkaku-sns-v231";
 // Stable cache for the large CDN libraries. Kept across app updates so React /
 // Babel are downloaded only once, not on every version bump.
 const LIB_CACHE = "jinkaku-libs-v1";
@@ -25,7 +25,10 @@ self.addEventListener("install", e => {
     const libs = await caches.open(LIB_CACHE);
     await Promise.all(LIB_ASSETS.map(async url => { if (!(await libs.match(url))) await libs.add(url); }));
     const c = await caches.open(CACHE);
-    await c.add(new Request("./index.html", { cache: "reload" }));
+    const res = await fetch(new Request("./index.html", { cache: "reload" }));
+    if (res.status !== 200) throw new Error("index.html " + res.status);
+    // 転送を経た返事はそのままだとオフライン起動に使えないため、中身だけを詰め直す
+    await c.put("./index.html", res.redirected ? new Response(await res.blob(), { headers: { "Content-Type": "text/html; charset=utf-8" } }) : res);
     await Promise.allSettled(APP_ASSETS.filter(a => a !== "./index.html").map(a => c.add(a)));
     await self.skipWaiting();
   })());
@@ -52,6 +55,7 @@ function isAppHtml(req) {
   return url.origin === scope.origin && (url.pathname === scope.pathname || url.pathname === scope.pathname + "index.html");
 }
 
+const APP_FILES = APP_ASSETS.map(a => new URL(a, self.location.href).href);
 const HTML_WAIT_MS = 3000; // 回線が遅いとき、この時間を過ぎたら控えで起動する
 
 // 新しいHTMLを取りに行く。間に合わなければ控えを返し、届いた分は次回のために控えておく
@@ -68,27 +72,25 @@ async function serveAppHtml(e) {
   e.waitUntil(network.catch(() => {}));
   const timer = new Promise(r => setTimeout(() => r(null), HTML_WAIT_MS));
   const res = await Promise.race([network.catch(() => null), timer]);
-  return res && res.status < 500 ? res : cached;
+  // 転送以外で200でない返事（404や500など）のときは、控えで起動できるようにする
+  return res && (res.status === 200 || res.type === "opaqueredirect") ? res : cached;
 }
 
 self.addEventListener("fetch", e => {
   const req = e.request;
   if (req.method !== "GET") return;
   if (isAppHtml(req)) { e.respondWith(serveAppHtml(e)); return; }
-  if (req.mode === "navigate") return; // 同じフォルダのほかのページには関わらない
-
-  // Everything else (CDN libs, icons, manifest): cache-first (fast, no re-download).
-  e.respondWith(
-    caches.match(req).then(cached => {
-      if (cached) return cached;
-      return fetch(req).then(res => {
-        if (res && res.status === 200 && (res.type === "basic" || res.type === "cors")) {
-          const copy = res.clone();
-          const target = LIB_ASSETS.includes(req.url) ? LIB_CACHE : CACHE;
-          caches.open(target).then(c => c.put(req, copy)).catch(() => {});
-        }
-        return res;
-      }).catch(() => cached);
-    })
-  );
+  // 扱うのは、このアプリのアイコンなどとライブラリだけ。ほかのページやほかのアプリの通信には関わらない
+  const isLib = LIB_ASSETS.includes(req.url);
+  if (req.mode === "navigate" || !(isLib || APP_FILES.includes(req.url))) return;
+  e.respondWith((async () => {
+    // 自分のキャッシュだけを見る（同じドメインのほかのアプリが保存した分は使わない）
+    const cache = await caches.open(isLib ? LIB_CACHE : CACHE);
+    const cached = await cache.match(req.url);
+    if (cached) return cached;
+    // ライブラリはcorsで取り直す（通常のscriptの取得では中身を確かめられず、控えに残せないため）
+    const res = await fetch(isLib ? new Request(req.url, { mode: "cors", credentials: "omit" }) : req);
+    if (res.status === 200 && (res.type === "basic" || res.type === "cors")) e.waitUntil(cache.put(req.url, res.clone()).catch(() => {}));
+    return res;
+  })());
 });
