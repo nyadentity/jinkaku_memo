@@ -45,11 +45,12 @@ const { useState, useEffect, useRef } = React;
 
 const STORAGE_KEY = "jinkaku-sns-v1"; // legacy localStorage key (for migration)
 const DRAFT_KEY = "jinkaku-sns-draft"; // localStorage key for in-progress compose + active member
-const APP_VERSION = "4.0"; // user-facing version, shown under 概要; bump on each update
+const APP_VERSION = "4.2"; // user-facing version, shown under 概要; bump on each update
 const LAST_BACKUP_KEY = "jinkaku-sns-last-backup"; // localStorage: timestamp of last file export
 const BACKUP_REMIND_DAYS = 7; // remind to export a backup after this many days
 const PALETTE = ["#a89ce0","#8fbce8","#7fd1bf","#f3a8b8","#f5cf8f","#f3b0d4","#8fd6de","#b3d98f","#f5c19a","#cfa8e0"];
 const DEFAULT_STATS_ORDER = ["yearly", "monthly", "members", "timeofday", "weekday"];
+const STATS_ITEMS = [["yearly", "年間の記録数"], ["monthly", "日別の記録数"], ["members", "メンバー別の記録の割合"], ["timeofday", "時間帯別の記録の傾向"], ["weekday", "曜日別の記録の傾向"]];
 
 const MENU_ITEMS = [["timeline", "タイムライン"], ["members", "メンバー"], ["talk", "トーク"], ["search", "検索"], ["stats", "統計"], ["bookmarks", "ブックマーク"], ["trash", "ごみ箱"], ["settings", "設定"], ["data", "バックアップ/概要"]];
 const DEFAULT_MENU = { v: 2, order: MENU_ITEMS.map(([k]) => k), hidden: [] };
@@ -197,6 +198,7 @@ function normalizeState(data) {
     alters: objs(d.alters).map(cleanAlter),
     posts: objs(d.posts).map(cleanPost),
     statsOrder,
+    statsHidden: Array.isArray(d.statsHidden) ? DEFAULT_STATS_ORDER.filter(k => d.statsHidden.includes(k)) : [],
     trash: cleanTrash(d.trash),
     menu: normalizeMenu(d.menu),
   };
@@ -220,7 +222,7 @@ function mergeById(base, mine, theirs, { key = x => x.id, front = false, both } 
 }
 const trashKey = t => t.type === "member" ? "m:" + t.member.id : t.type === "reply" ? "r:" + t.reply.id : "p:" + t.post.id;
 
-const MAIN_FIELDS = ["alters", "posts", "statsOrder", "trash", "menu"];
+const MAIN_FIELDS = ["alters", "posts", "statsOrder", "statsHidden", "trash", "menu"];
 const MAIN_OPS = {
   revKey: MAIN_REV_KEY,
   blank: () => normalizeState(null),
@@ -234,6 +236,7 @@ const MAIN_OPS = {
     }),
     trash: mergeById(base.trash, mine.trash, theirs.trash, { key: trashKey, front: true }),
     statsOrder: mine.statsOrder !== base.statsOrder ? mine.statsOrder : theirs.statsOrder,
+    statsHidden: mine.statsHidden !== base.statsHidden ? mine.statsHidden : theirs.statsHidden,
     menu: mine.menu !== base.menu ? mine.menu : theirs.menu,
   }),
 };
@@ -2025,6 +2028,17 @@ function OrderList({ items, value, onChange, defaults, locked, name }) {
   );
 }
 
+// 開閉の状態を端末に覚えておくuseState
+function useRememberedOpen(name) {
+  const key = "jinkaku-open-" + name;
+  const [open, setOpen] = useState(() => { try { return localStorage.getItem(key) === "1"; } catch { return false; } });
+  const toggle = () => {
+    setOpen(!open);
+    try { localStorage.setItem(key, open ? "0" : "1"); } catch {}
+  };
+  return [open, toggle];
+}
+
 // depsが変わったときだけ中身を描き直す
 const Frozen = React.memo(({ render }) => render(), (a, b) => a.deps.length === b.deps.length && a.deps.every((d, i) => d === b.deps[i]));
 
@@ -2032,6 +2046,8 @@ function App() {
   const [alters, setAlters] = useState([]);
   const [posts, setPosts] = useState([]);
   const [statsOrder, setStatsOrder] = useState(DEFAULT_STATS_ORDER);
+  const [statsHidden, setStatsHidden] = useState([]); // 統計で隠す項目
+  const statsShown = statsOrder.filter(k => !statsHidden.includes(k));
   const [trash, setTrash] = useState([]); // { post, deletedAt } kept for 1 day
   const [activeAlterId, setActiveAlterId] = useState(null);
   const [loaded, setLoaded] = useState(false);
@@ -2090,7 +2106,7 @@ function App() {
   const [imageOnly, setImageOnly] = useState(false);
   const [switchOnly, setSwitchOnly] = useState(false);
   const [pollOnly, setPollOnly] = useState(false);
-  const [memberFilterExpanded, setMemberFilterExpanded] = useState(false);
+  const [memberFilterExpanded, toggleMemberFilter] = useRememberedOpen("filter-member");
   const [selectedDate, setSelectedDate] = useState(null); // "YYYY-MM-DD"
   const [calendarMonth, setCalendarMonth] = useState(() => {
     const d = new Date();
@@ -2104,7 +2120,7 @@ function App() {
   const [talkOpen, setTalkOpen] = useState(null);   // { id, msgId? } 開いているルーム
   const [talkSheet, setTalkSheet] = useState(null); // { room, isNew? } 作成・設定
   const [talkOnly, setTalkOnly] = useState(false);
-  const [tagFilterExpanded, setTagFilterExpanded] = useState(false);
+  const [tagFilterExpanded, toggleTagFilter] = useRememberedOpen("filter-tag");
   const [resultLimit, setResultLimit] = useState(100);
   useNoAutoZoom(tab === "talk" || !!talkOpen || !!talkSheet);
   const talkById = React.useMemo(() => {
@@ -2155,11 +2171,11 @@ function App() {
 
   useEffect(() => setResultLimit(100), [searchQuery, selectedTag, selectedMember, selectedDate, imageOnly, switchOnly, pollOnly, talkOnly, tab]);
 
-  const mainValue = React.useMemo(() => ({ alters, posts, statsOrder, trash, menu }), [alters, posts, statsOrder, trash, menu]);
+  const mainValue = React.useMemo(() => ({ alters, posts, statsOrder, statsHidden, trash, menu }), [alters, posts, statsOrder, statsHidden, trash, menu]);
   const mainSync = useSynced({
     value: mainValue, ready: loaded, ops: MAIN_OPS,
     apply: v => {
-      setAlters(v.alters); setPosts(v.posts); setStatsOrder(v.statsOrder); setTrash(v.trash); setMenu(v.menu);
+      setAlters(v.alters); setPosts(v.posts); setStatsOrder(v.statsOrder); setStatsHidden(v.statsHidden); setTrash(v.trash); setMenu(v.menu);
       setActiveAlterId(id => v.alters.some(a => a.id === id) ? id : v.alters[0] ? v.alters[0].id : null);
     },
   });
@@ -2184,6 +2200,7 @@ function App() {
       setAlters(data.alters);
       setPosts(data.posts);
       setStatsOrder(data.statsOrder);
+      setStatsHidden(data.statsHidden);
       setMenu(data.menu);
       // タイムラインを隠しているときは、メニューの先頭の画面から始める
       if (data.menu.hidden.includes("timeline")) setTab(data.menu.order.find(k => !data.menu.hidden.includes(k)));
@@ -2522,7 +2539,8 @@ function App() {
     setStatsOrder(prev => {
       const idx = prev.indexOf(key);
       if (idx < 0) return prev;
-      const next = idx + dir;
+      let next = idx + dir;
+      while (statsHidden.includes(prev[next])) next += dir;
       if (next < 0 || next >= prev.length) return prev;
       const arr = [...prev];
       const [item] = arr.splice(idx, 1);
@@ -2807,7 +2825,7 @@ function App() {
       if (noTalk) alert("トークのデータを読み込めていないため、このファイルにトークは入っていません。アプリを開き直してから、もう一度保存してください。");
       else markBackedUp();
     };
-    const text = JSON.stringify({ alters, posts, statsOrder, trash, menu, ...(talkStore.status === "ready" ? { talk } : {}) });
+    const text = JSON.stringify({ alters, posts, statsOrder, statsHidden, trash, menu, ...(talkStore.status === "ready" ? { talk } : {}) });
     const now = new Date();
     const pad = n => String(n).padStart(2, "0");
     const filename = `jinkaku-memo-backup-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}${noTalk ? "-no-talk" : ""}.json`;
@@ -2862,6 +2880,7 @@ function App() {
     if (Array.isArray(raw.trash)) setTrash(data.trash);
     if (raw.menu) setMenu(data.menu);
     if (Array.isArray(raw.statsOrder)) setStatsOrder(data.statsOrder);
+    if (Array.isArray(raw.statsHidden)) setStatsHidden(data.statsHidden);
     setActiveAlterId(data.alters[0] ? data.alters[0].id : null);
     if (talkData) talkStore.replaceTalk(talkData);
     else if (talkStore.status === "ready") { // 残すトークの発言者がいなくなる場合は、名前と色を控えておく
@@ -2888,6 +2907,7 @@ function App() {
     setAlters([]);
     setPosts([]);
     setStatsOrder(DEFAULT_STATS_ORDER);
+    setStatsHidden([]);
     setActiveAlterId(null);
     setTrash([]);
     setMenu(DEFAULT_MENU);
@@ -3708,7 +3728,7 @@ function App() {
               <div style={{ marginBottom: 16 }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: memberFilterExpanded ? 8 : 0 }}>
                   <div style={{ fontSize: 12, color: "#00000066" }}>メンバーで絞り込み</div>
-                  <button onClick={() => setMemberFilterExpanded(v => !v)} style={{
+                  <button onClick={toggleMemberFilter} style={{
                     border: "none", background: "transparent", color: "#00000077",
                     fontSize: 12, cursor: "pointer", fontFamily: "inherit", padding: 0,
                   }}>{memberFilterExpanded ? "閉じる ▲" : "表示 ▼"}</button>
@@ -3742,7 +3762,7 @@ function App() {
               <div style={{ marginBottom: 16 }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: tagFilterExpanded ? 8 : 0 }}>
                   <div style={{ fontSize: 12, color: "#00000066" }}>タグで絞り込み</div>
-                  <button onClick={() => setTagFilterExpanded(v => !v)} aria-label={tagFilterExpanded ? "タグの絞り込みを閉じる" : "タグの絞り込みを表示"} style={{
+                  <button onClick={toggleTagFilter} aria-label={tagFilterExpanded ? "タグの絞り込みを閉じる" : "タグの絞り込みを表示"} style={{
                     border: "none", background: "transparent", color: "#00000077",
                     fontSize: 12, cursor: "pointer", fontFamily: "inherit", padding: 0,
                   }}>{tagFilterExpanded ? "閉じる ▲" : "表示 ▼"}</button>
@@ -4324,7 +4344,10 @@ function App() {
 
           return (
             <div style={{ padding: "8px 16px" }}>
-              {statsOrder.map((key, idx) => {
+              {statsShown.length === 0 && (
+                <div style={{ textAlign: "center", color: "#00000055", padding: "40px 20px", fontSize: 13, lineHeight: 1.8 }}>表示する項目がありません。<br />設定の「統計の項目」で選べます。</div>
+              )}
+              {statsShown.map((key, idx) => {
                 const content = statsSections[key];
                 if (!content) return null;
                 return (
@@ -4348,10 +4371,10 @@ function App() {
                                 background: "transparent", color: idx === 0 ? "#00000022" : "#2d2a3a",
                                 padding: "10px 14px", fontSize: 13, cursor: idx === 0 ? "default" : "pointer", fontFamily: "inherit",
                               }}>上へ移動</button>
-                              <button onClick={() => { moveStatsSection(key, 1); setStatsMenuOpenKey(null); }} disabled={idx === statsOrder.length - 1} style={{
+                              <button onClick={() => { moveStatsSection(key, 1); setStatsMenuOpenKey(null); }} disabled={idx === statsShown.length - 1} style={{
                                 display: "block", width: "100%", textAlign: "left", border: "none",
-                                background: "transparent", color: idx === statsOrder.length - 1 ? "#00000022" : "#2d2a3a",
-                                padding: "10px 14px", fontSize: 13, cursor: idx === statsOrder.length - 1 ? "default" : "pointer", fontFamily: "inherit",
+                                background: "transparent", color: idx === statsShown.length - 1 ? "#00000022" : "#2d2a3a",
+                                padding: "10px 14px", fontSize: 13, cursor: idx === statsShown.length - 1 ? "default" : "pointer", fontFamily: "inherit",
                               }}>下へ移動</button>
                             </div>
                           </React.Fragment>
@@ -4436,6 +4459,12 @@ function App() {
               右上のメニューに出す項目と並び順を変えられます。チェックを外した項目は隠れますが、データは消えません。
             </div>
             <OrderList name="メニューの項目" items={MENU_ITEMS} value={menu} onChange={setMenu} defaults={DEFAULT_MENU} locked="settings" />
+            <div style={{ marginTop: 28, paddingTop: 18, borderTop: "1px solid #00000010", marginBottom: 6, fontSize: 13, fontWeight: 700, color: "#2d2a3a" }}>統計の項目</div>
+            <div style={{ fontSize: 12, color: "#00000066", marginBottom: 10, lineHeight: 1.7 }}>
+              統計に出す項目と並び順を変えられます。チェックを外した項目は隠れますが、データは消えません。
+            </div>
+            <OrderList name="統計の項目" items={STATS_ITEMS} value={{ order: statsOrder, hidden: statsHidden }} defaults={{ order: DEFAULT_STATS_ORDER, hidden: [] }}
+              onChange={fn => { const n = fn({ order: statsOrder, hidden: statsHidden }); setStatsOrder(n.order); setStatsHidden(n.hidden); }} />
           </div>
         )}
 
