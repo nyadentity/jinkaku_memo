@@ -45,7 +45,7 @@ const { useState, useEffect, useRef } = React;
 
 const STORAGE_KEY = "jinkaku-sns-v1"; // legacy localStorage key (for migration)
 const DRAFT_KEY = "jinkaku-sns-draft"; // localStorage key for in-progress compose + active member
-const APP_VERSION = "4.2"; // user-facing version, shown under 概要; bump on each update
+const APP_VERSION = "4.4"; // user-facing version, shown under 概要; bump on each update
 const LAST_BACKUP_KEY = "jinkaku-sns-last-backup"; // localStorage: timestamp of last file export
 const BACKUP_REMIND_DAYS = 7; // remind to export a backup after this many days
 const PALETTE = ["#a89ce0","#8fbce8","#7fd1bf","#f3a8b8","#f5cf8f","#f3b0d4","#8fd6de","#b3d98f","#f5c19a","#cfa8e0"];
@@ -107,11 +107,11 @@ function openDB() {
 }
 
 // iOSではDBの接続が一時的に切れることがあるため、つなぎ直して再試行する
-async function withDbRetry(fn) {
+async function withDbRetry(fn, tries = 3) {
   for (let i = 0; ; i++) {
     try { return await fn(); }
     catch (err) {
-      if (i >= 2) throw err;
+      if (i >= tries - 1) throw err;
       dropDB();
       await new Promise(r => setTimeout(r, 300 * (i + 1)));
     }
@@ -119,6 +119,8 @@ async function withDbRetry(fn) {
 }
 
 const DB_WAIT_MS = 20000; // DBからこの時間返事がなければ失敗とみなし、つなぎ直す
+const DB_PULL_WAIT_MS = 6000; // ほかの画面の分を取り込む間は保存を待たせるので、早めに見切る
+const SAVE_NOTE_MS = 8000; // 保存できていない状態がこれだけ続いたら案内を出す
 const DB_WRITE_WAIT_MS = 60000; // 書き込みは量が多いと時間がかかるため長めに待つ
 function withLimit(p, ms, onLimit) {
   return new Promise((resolve, reject) => {
@@ -128,7 +130,7 @@ function withLimit(p, ms, onLimit) {
 }
 
 // 1回の読み書き。書き込みが確定したときだけ成功とし、中断（容量不足など）は失敗として返す
-function dbTx(mode, run) {
+function dbTx(mode, run, { wait, tries } = {}) {
   const go = (db, job) => new Promise((resolve, reject) => {
     if (job.off) { reject(new Error("stale")); return; }
     const tx = job.tx = db.transaction(IDB_STORE, mode);
@@ -140,9 +142,9 @@ function dbTx(mode, run) {
   });
   return withDbRetry(() => {
     const job = { off: false, tx: null };
-    return withLimit(_db ? go(_db, job) : openDB().then(db => go(db, job)), mode === "readonly" ? DB_WAIT_MS : DB_WRITE_WAIT_MS,
+    return withLimit(_db ? go(_db, job) : openDB().then(db => go(db, job)), wait || (mode === "readonly" ? DB_WAIT_MS : DB_WRITE_WAIT_MS),
       () => { job.off = true; if (job.tx) job.tx.abort(); });
-  });
+  }, tries);
 }
 
 // ---- 読み込んだデータの形を整える（壊れた項目があっても画面が開けるように） ----
@@ -152,6 +154,17 @@ const asId = v => (v == null || v === "" ? uid() : v);
 const asText = v => (typeof v === "string" ? v : v == null ? "" : String(v));
 const asColor = v => (/^#[0-9a-f]{6}$/i.test(v || "") ? v : "#999999");
 const asImage = v => (typeof v === "string" && v ? v : null);
+const MAX_IMAGES = 4;
+// 画像の保存の形：1枚目は image（トークは大きさの imgW・imgH も）、2枚目以降は more に { src, w, h } の並びで入れる
+const imagesOf = x => (x && x.image ? [{ src: x.image, w: x.imgW, h: x.imgH }, ...(x.more || [])] : []);
+const packImages = list => ({ image: list[0] ? list[0].src : null, more: list.slice(1).map(({ src, w, h }) => ({ src, w, h })) });
+const sameImages = (a, b) => a.length === b.length && a.every((x, i) => x.src === b[i].src);
+function cleanImages(x) {
+  const image = asImage(x.image);
+  if (!("more" in x)) return { image };
+  const more = objs(x.more).filter(y => asImage(y.src)).slice(0, MAX_IMAGES - 1);
+  return image || !more.length ? { image, more } : { image: more[0].src, imgW: more[0].w, imgH: more[0].h, more: more.slice(1) };
+}
 function asTime(v) {
   const n = v == null || v === "" ? NaN : Number(v);
   return Number.isFinite(n) && Math.abs(n) <= 8.64e15 ? n : Date.now();
@@ -169,14 +182,14 @@ function cleanReply(r) {
 }
 function cleanPost(p) {
   const out = {
-    ...p, ...cleanWho(p), id: asId(p.id), content: asText(p.content), image: asImage(p.image), ts: asTime(p.ts),
+    ...p, ...cleanWho(p), id: asId(p.id), content: asText(p.content), ...cleanImages(p), ts: asTime(p.ts),
     tags: (Array.isArray(p.tags) ? p.tags : asText(p.tags).split(/[,\s、]+/)).filter(t => t != null && t !== "").map(asText),
     replies: objs(p.replies).map(cleanReply),
   };
   if ("poll" in p) out.poll = cleanPoll(p.poll);
   if ("quoteOf" in p) {
     const q = p.quoteOf;
-    out.quoteOf = isObj(q) ? { ...q, ...cleanWho(q), content: asText(q.content), image: asImage(q.image), poll: cleanPoll(q.poll), ts: asTime(q.ts) } : null;
+    out.quoteOf = isObj(q) ? { ...q, ...cleanWho(q), content: asText(q.content), ...cleanImages(q), poll: cleanPoll(q.poll), ts: asTime(q.ts) } : null;
   }
   if ("repostOf" in p && !isObj(p.repostOf)) out.repostOf = null;
   return out;
@@ -246,15 +259,21 @@ const syncChannel = "BroadcastChannel" in window ? new BroadcastChannel("jinkaku
 // 画面の内容(value)とDBを一致させる。変更はすぐ保存し、失敗したら知らせて再試行する
 function useSynced({ value, ready, ops, apply }) {
   const [error, setError] = useState(false);
-  const st = useRef({ synced: null, rev: 0, busy: false, again: false, timer: null }).current;
+  const st = useRef({ synced: null, rev: 0, busy: false, again: false, timer: null, slow: null }).current;
   const now = useRef(null);
   now.current = { value, ready, apply };
 
   function setValue(v) { now.current.value = v; now.current.apply(v); }
   function start(v, rev) { st.synced = v; st.rev = rev; } // 読み込んだ直後に呼ぶ
 
+  const dirty = () => now.current.ready && !ops.same(now.current.value, st.synced);
+  function settled() { clearTimeout(st.slow); st.slow = null; setError(false); }
+
   function save() {
-    if (!now.current.ready || st.busy || ops.same(now.current.value, st.synced)) return;
+    if (!now.current.ready) return;
+    if (!dirty()) { if (!st.busy) settled(); return; }
+    if (!st.slow) st.slow = setTimeout(() => { st.slow = null; if (dirty()) setError(true); }, SAVE_NOTE_MS);
+    if (st.busy) return;
     st.busy = true;
     clearTimeout(st.timer);
     const mine = now.current.value, base = st.synced;
@@ -280,7 +299,7 @@ function useSynced({ value, ready, ops, apply }) {
       st.synced = final;
       st.rev = rev;
       st.busy = false;
-      setError(false);
+      settled();
       if (final !== mine) {
         const cur = now.current.value;
         setValue(ops.same(cur, mine) ? final : ops.merge(mine, cur, final));
@@ -307,7 +326,7 @@ function useSynced({ value, ready, ops, apply }) {
         if (rev < st.rev) set({ lost: true });
         else if (rev !== st.rev) ops.read(store, v => set({ v, rev }));
       };
-    }).then(x => {
+    }, { wait: DB_PULL_WAIT_MS, tries: 2 }).then(x => {
       if (!x) return;
       if (x.lost) { st.synced = ops.blank(); return; } // 消えていた分は、この後のsaveで書き戻す
       const base = st.synced, cur = now.current.value;
@@ -329,6 +348,7 @@ function useSynced({ value, ready, ops, apply }) {
       window.removeEventListener("pagehide", save);
       if (syncChannel) syncChannel.removeEventListener("message", msg);
       clearTimeout(st.timer);
+      clearTimeout(st.slow);
     };
   }, []);
   return { error, start };
@@ -665,7 +685,7 @@ function normalizeTalk(src) {
   const d = isObj(src) ? src : {};
   const arr = v => (Array.isArray(v) ? v : []);
   const cleanMsg = m => ({
-    ...m, id: asId(m.id), text: asText(m.text), image: asImage(m.image), ts: asTime(m.ts),
+    ...m, id: asId(m.id), text: asText(m.text), ...cleanImages(m), ts: asTime(m.ts),
     ...("quote" in m ? { quote: isObj(m.quote) ? { ...m.quote, text: asText(m.quote.text) } : null } : {}),
   });
   const cleanRoom = ({ folderId, ...r }) => ({
@@ -791,29 +811,143 @@ function talkWho(byId, id) {
   return byId[id] || { id, name: "不明", color: "#999999", emoji: "" };
 }
 
-// 画像ファイルを縮小してデータURLにする（透過部分は白）
-function readTalkImage(file, maxDim, quality, done) {
-  if (!file || (file.type && !file.type.startsWith("image/"))) return;
-  const fail = () => alert("この写真は読み込めませんでした。別の写真か、スクリーンショットを撮ってそれを選んでみてください。");
-  const reader = new FileReader();
-  reader.onerror = fail;
-  reader.onload = () => {
-    const img = new Image();
-    img.onerror = fail;
-    img.onload = () => {
-      const s = Math.min(1, maxDim / Math.max(img.width, img.height));
-      const w = Math.max(1, Math.round(img.width * s)), h = Math.max(1, Math.round(img.height * s));
-      const c = document.createElement("canvas");
-      c.width = w; c.height = h;
-      const ctx = c.getContext("2d");
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, w, h);
-      ctx.drawImage(img, 0, 0, w, h);
-      done(c.toDataURL("image/jpeg", quality), w, h);
+// 写真を縮小して読み込む。読めなければ null
+function readImage(file, maxDim, quality) {
+  return new Promise(resolve => {
+    const reader = new FileReader();
+    reader.onerror = () => resolve(null);
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => resolve(null);
+      img.onload = () => { try {
+        const s = Math.min(1, maxDim / Math.max(img.width, img.height));
+        const w = Math.max(1, Math.round(img.width * s)), h = Math.max(1, Math.round(img.height * s));
+        const c = document.createElement("canvas");
+        c.width = w; c.height = h;
+        const ctx = c.getContext("2d");
+        ctx.fillStyle = "#ffffff"; // 透過部分が黒くならないように
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        const src = c.toDataURL("image/jpeg", quality);
+        c.width = c.height = 0; // iOSで描画用のメモリが残らないように
+        resolve(src.startsWith("data:image/") ? { src, w, h } : null); // メモリ不足のときは空の結果が返る
+      } catch { resolve(null); } };
+      img.src = reader.result;
     };
-    img.src = reader.result;
+    reader.readAsDataURL(file);
+  });
+}
+
+// 送信・保存する前の画像の並び（4枚まで）
+function useImages(initial, maxDim, quality) {
+  const [list, setList] = useState(initial);
+  const [busy, setBusy] = useState(false); // 読み込み中。終わる前に送信して、画像が次の投稿へ回るのを防ぐ
+  const now = useRef(null), turn = useRef(0);
+  now.current = list;
+  return {
+    list, busy,
+    reset(next = []) { turn.current++; setBusy(false); setList(next); }, // 読み込み途中の分は捨てる
+    remove(i) { setList(l => l.filter((_, j) => j !== i)); },
+    async add(files) {
+      const all = Array.from(files).filter(f => !f.type || f.type.startsWith("image/"));
+      const picked = all.slice(0, MAX_IMAGES - now.current.length), t = turn.current;
+      if (!all.length) return;
+      let failed = 0;
+      setBusy(true);
+      for (const f of picked) { // メモリを使いすぎないよう1枚ずつ
+        const r = await readImage(f, maxDim, quality);
+        if (turn.current !== t) return;
+        if (r) setList(l => [...l, r].slice(0, MAX_IMAGES)); else failed++;
+      }
+      setBusy(false);
+      const notes = [
+        picked.length < all.length && `画像は${MAX_IMAGES}枚までです。${all.length}枚のうち、先頭の${picked.length}枚を選びました。`,
+        failed && `${failed}枚の写真を読み込めませんでした。別の写真か、スクリーンショットを撮ってそれを選んでみてください。`,
+      ].filter(Boolean);
+      if (notes.length) setTimeout(() => alert(notes.join("\n")), 50);
+    },
   };
-  reader.readAsDataURL(file);
+}
+
+function ImageButton({ images, label = "画像", style }) {
+  const off = images.busy || images.list.length >= MAX_IMAGES;
+  return (
+    <label style={{ ...style, cursor: off ? "default" : "pointer", opacity: off ? 0.45 : 1 }}>
+      {images.busy ? "読み込み中" : images.list.length ? `${label} ${images.list.length}/${MAX_IMAGES}` : label}
+      <input type="file" accept="image/*" multiple disabled={off} style={{ display: "none" }}
+        onChange={e => { images.add(e.target.files); e.target.value = ""; }} />
+    </label>
+  );
+}
+
+// 選んだ画像の一覧。×で1枚ずつ外せる
+function PickedImages({ images, small }) {
+  const n = images.list.length, single = n === 1 && !small;
+  const side = small ? 64 : `calc((100% - 18px) / ${MAX_IMAGES})`; // 1辺。高さはpaddingで同じ長さにする
+  if (!n) return null;
+  return (
+    <div style={{ display: "flex", alignItems: "flex-start", gap: 6, marginTop: 8, marginBottom: 4 }}>
+      {images.list.map((x, i) => (
+        <div key={i} style={{ position: "relative", flexShrink: 0, ...(single ? { maxWidth: "100%" } : { width: side, height: 0, paddingTop: side }) }}>
+          <img src={x.src} alt={`選んだ画像${i + 1}`} style={{
+            display: "block", borderRadius: single ? 12 : 8, ...(single ? { maxWidth: "100%", maxHeight: 240 } : { position: "absolute", top: 0, left: 0, width: "100%", height: "100%", objectFit: "cover" }),
+          }} />
+          <button onMouseDown={keepFocus} onClick={() => images.remove(i)} aria-label={`画像${i + 1}を外す`} style={{
+            position: "absolute", top: single ? 8 : 3, right: single ? 8 : 3, width: single ? 28 : 24, height: single ? 28 : 24, borderRadius: "50%", padding: 0,
+            border: "none", background: "#00000099", color: "#fff", fontSize: single ? 16 : 14, cursor: "pointer",
+            display: "flex", alignItems: "center", justifyContent: "center",
+          }}>×</button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// 画像の表示。1枚はそのままの形、2枚以上は並べて切り抜く
+function ImageGrid({ images, maxHeight, radius, width, onOpen, style }) {
+  const n = images.length;
+  if (!n) return null;
+  const tap = i => (onOpen ? e => onOpen(i, e) : undefined), cursor = onOpen ? "pointer" : undefined;
+  if (n === 1) return <img src={images[0].src} alt="" onClick={tap(0)} style={{ maxWidth: "100%", maxHeight, borderRadius: radius, display: "block", cursor, ...style }} />;
+  return (
+    <div style={{ position: "relative", overflow: "hidden", borderRadius: radius, width: width || "100%", maxWidth: width ? "100%" : maxHeight, ...style }}>
+      <div style={{ paddingTop: n === 2 ? "50%" : "100%" }} />
+      <div style={{
+        position: "absolute", top: 0, left: 0, width: "100%", height: "100%",
+        display: "grid", gridTemplateColumns: "1fr 1fr", gridTemplateRows: n === 2 ? "1fr" : "1fr 1fr", gap: 4,
+      }}>
+        {images.map((x, i) => (
+          <div key={i} onClick={tap(i)} style={{ position: "relative", minWidth: 0, minHeight: 0, cursor, gridRow: n === 3 && i === 0 ? "span 2" : "auto" }}>
+            <img src={x.src} alt="" style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// 画像を大きく表示。2枚以上は横に送れる。タップで閉じる
+function ImageViewer({ images, start = 0, onClose }) {
+  const box = useRef(null), row = useRef(null);
+  const [at, setAt] = useState(start);
+  useTouchLock(box);
+  React.useLayoutEffect(() => { row.current.scrollLeft = start * row.current.clientWidth; }, []);
+  return (
+    <div ref={box} onClick={onClose} role="dialog" aria-label="画像の表示" style={{ position: "fixed", inset: 0, background: "#000000dd", zIndex: 950 }}>
+      <div ref={row} onScroll={e => setAt(Math.round(e.currentTarget.scrollLeft / e.currentTarget.clientWidth))} style={{
+        display: "flex", width: "100%", height: "100%", overflowX: "auto", overflowY: "hidden", scrollSnapType: "x mandatory", WebkitOverflowScrolling: "touch",
+      }}>
+        {images.map((x, i) => (
+          <div key={i} style={{ flex: "0 0 100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center", scrollSnapAlign: "start", scrollSnapStop: "always" }}>
+            <img src={x.src} alt={`${i + 1}枚目の画像`} style={{ maxWidth: "100%", maxHeight: "100%" }} />
+          </div>
+        ))}
+      </div>
+      {images.length > 1 && (
+        <div style={{ position: "absolute", left: 0, right: 0, bottom: "calc(20px + env(safe-area-inset-bottom))", textAlign: "center", fontSize: 13, color: "#ffffffcc", pointerEvents: "none" }}>{at + 1} / {images.length}</div>
+      )}
+    </div>
+  );
 }
 
 async function shareTalkFiles(files) {
@@ -992,11 +1126,14 @@ const TalkBubble = React.memo(function TalkBubble({ m, who, quoteWho, quoteText,
   const st = room.style;
   const { bg, border, fg } = talkBubble(room, m.alterId, who);
   // 画像は枠で囲まない。本文があれば本文の上、引用だけなら引用の下に置く
+  const pics = imagesOf(m);
+  const openMenu = i => onTap && onTap(m.id, document.getElementById("tm-pic-" + m.id).getBoundingClientRect(), i);
   const image = m.image && (
-    <img key="image" src={m.image} alt="" onClick={e => onTap && onTap(m.id, e.currentTarget.getBoundingClientRect())} style={{
-      display: "block", width: m.imgW || "auto", maxWidth: "100%", height: "auto", cursor: onTap ? "pointer" : "default",
-      aspectRatio: m.imgW ? `${m.imgW} / ${m.imgH}` : "auto", borderRadius: 12,
-    }} />
+    <div id={"tm-pic-" + m.id} style={{ maxWidth: "100%" }}>
+      <ImageGrid images={pics} width={260} radius={12} onOpen={onTap && openMenu} style={pics.length > 1 ? undefined : {
+        width: m.imgW || "auto", height: "auto", aspectRatio: m.imgW ? `${m.imgW} / ${m.imgH}` : "auto",
+      }} />
+    </div>
   );
   const bubble = (
               <div onClick={e => onTap && onTap(m.id, e.currentTarget.getBoundingClientRect())} style={{
@@ -1076,14 +1213,16 @@ function SpeakerStrip({ list, activeId, onPick, extra }) {
 
 function readDrafts() { try { return JSON.parse(localStorage.getItem(TALK_DRAFTS_KEY) || "{}") || {}; } catch { return {}; } }
 
-const heldImages = {}; // 送信前の画像。ルームを出入りしても残す（アプリを閉じると消える）
+const heldImages = {}; // 送信前の画像の並び。ルームを出入りしても残す（アプリを閉じると消える）
 const DISCARD_TEXT = "書きかけの内容があります。破棄して続けますか？";
 const askDiscard = (dirty, close) => () => { if (!dirty || window.confirm(DISCARD_TEXT)) close(); };
 
+const packTalkImages = list => ({ ...packImages(list), imgW: list[0] ? list[0].w : null, imgH: list[0] ? list[0].h : null });
+
 function TalkComposer({ room, speakers, speaker, onSpeaker, onSend, onMembers, note, onNoteClose, kb, focusKey }) {
   const [text, setText] = useState(() => readDrafts()[room.id] || "");
-  const [img, setImg] = useState(() => heldImages[room.id] || null); // { src, w, h }
-  useEffect(() => { if (img) heldImages[room.id] = img; else delete heldImages[room.id]; }, [img]);
+  const images = useImages(() => heldImages[room.id] || [], 1000, 0.7), pics = images.list;
+  useEffect(() => { if (pics.length) heldImages[room.id] = pics; else delete heldImages[room.id]; }, [pics]);
   const ta = useRef(null);
   React.useLayoutEffect(() => {
     const el = ta.current;
@@ -1100,12 +1239,12 @@ function TalkComposer({ room, speakers, speaker, onSpeaker, onSend, onMembers, n
   }, [text]);
   useEffect(() => { if (focusKey && ta.current) ta.current.focus(); }, [focusKey]);
 
-  const can = !!speaker && (!!text.trim() || !!img);
+  const can = !!speaker && !images.busy && (!!text.trim() || pics.length > 0);
   function send() {
     if (!can) return;
-    onSend({ text: text.trim(), image: img ? img.src : null, imgW: img ? img.w : null, imgH: img ? img.h : null });
+    onSend({ text: text.trim(), ...packTalkImages(pics) });
     setText("");
-    setImg(null);
+    images.reset();
   }
   const bottom = { paddingBottom: kb ? 8 : "calc(8px + env(safe-area-inset-bottom))" };
   if (!speaker) {
@@ -1126,18 +1265,11 @@ function TalkComposer({ room, speakers, speaker, onSpeaker, onSend, onMembers, n
       <SpeakerStrip list={speakers} activeId={speaker.id} onPick={onSpeaker} extra={
         <button onClick={onMembers} aria-label="参加者を変更" style={{ ...tkIcon, height: "auto", fontSize: 18, color: "#00000044" }}>＋</button>
       } />
-      {img && (
-        <div style={{ padding: "4px 16px", display: "flex", alignItems: "center", gap: 8 }}>
-          <img src={img.src} alt="" style={{ height: 64, borderRadius: 8 }} />
-          <button onMouseDown={keepFocus} onClick={() => setImg(null)} style={tkBtn}>画像を外す</button>
-        </div>
-      )}
+      <div style={{ padding: "0 16px" }}><PickedImages images={images} small /></div>
       <div style={{ display: "flex", alignItems: "flex-end", gap: 8, padding: "2px 16px 0" }}>
-        <label style={{ height: 38, display: "flex", alignItems: "center", cursor: "pointer", flexShrink: 0 }}>
-          <span style={{ padding: "4px 10px", borderRadius: 14, border: "1px solid #00000018", fontSize: 12, color: "#00000077" }}>画像</span>
-          <input type="file" accept="image/*" style={{ display: "none" }}
-            onChange={e => { readTalkImage(e.target.files[0], 1000, 0.7, (src, w, h) => setImg({ src, w, h })); e.target.value = ""; }} />
-        </label>
+        <div style={{ height: 38, display: "flex", alignItems: "center", flexShrink: 0 }}>
+          <ImageButton images={images} style={{ padding: "4px 10px", borderRadius: 14, border: "1px solid #00000018", fontSize: 12, color: "#00000077", whiteSpace: "nowrap" }} />
+        </div>
         <textarea ref={ta} rows={1} value={text} onChange={e => setText(e.target.value)}
           onKeyDown={e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) send(); }}
           placeholder={`${speaker.name} の発言`} style={{
@@ -1157,27 +1289,21 @@ function TalkEditSheet({ m, speakers, onSave, onDelete, onClose }) {
   const origTs = tsToLocalInput(m.ts);
   const [alterId, setAlterId] = useState(m.alterId);
   const [text, setText] = useState(m.text || "");
-  const [img, setImg] = useState(m.image ? { src: m.image, w: m.imgW, h: m.imgH } : null);
+  const images = useImages(() => imagesOf(m), 1000, 0.7), pics = images.list;
   const [ts, setTs] = useState(origTs);
   const [resort, setResort] = useState(true);
   const tsChanged = ts !== origTs;
   const parsed = parseLocalInput(ts);
-  const can = (text.trim() || img) && !isNaN(parsed);
-  const dirty = tsChanged || alterId !== m.alterId || text !== (m.text || "") || (img ? img.src : null) !== (m.image || null);
+  const can = (text.trim() || pics.length > 0) && !images.busy && !isNaN(parsed);
+  const dirty = tsChanged || alterId !== m.alterId || text !== (m.text || "") || images.busy || !sameImages(pics, imagesOf(m));
   return (
     <TalkSheet title="発言を編集" onClose={askDiscard(dirty, onClose)}>
       <div style={{ ...tkLabel, margin: "4px 0 2px" }}>話者</div>
       <div style={{ margin: "0 -16px" }}><SpeakerStrip list={speakers} activeId={alterId} onPick={setAlterId} /></div>
       <div style={tkLabel}>本文</div>
       <AutoTextarea value={text} onChange={e => setText(e.target.value)} rows={3} aria-label="本文" style={{ ...tkField, lineHeight: 1.6 }} />
-      {img && <img src={img.src} alt="" style={{ maxWidth: "60%", maxHeight: 180, borderRadius: 10, display: "block", marginTop: 10 }} />}
-      <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-        <label style={tkBtn}>{img ? "画像を変更" : "画像を追加"}
-          <input type="file" accept="image/*" style={{ display: "none" }}
-            onChange={e => { readTalkImage(e.target.files[0], 1000, 0.7, (src, w, h) => setImg({ src, w, h })); e.target.value = ""; }} />
-        </label>
-        {img && <button onClick={() => setImg(null)} style={tkBtn}>画像を外す</button>}
-      </div>
+      <PickedImages images={images} small />
+      <div style={{ display: "flex", marginTop: 10 }}><ImageButton images={images} label={pics.length ? "画像" : "画像を追加"} style={tkBtn} /></div>
       <div style={tkLabel}>日時</div>
       <input type="datetime-local" aria-label="日時" value={ts} onChange={e => setTs(e.target.value)} style={{ ...tkField, display: "block", minWidth: 0, maxWidth: "100%", WebkitAppearance: "none", appearance: "none" }} />
       {tsChanged && (
@@ -1188,7 +1314,7 @@ function TalkEditSheet({ m, speakers, onSave, onDelete, onClose }) {
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 20 }}>
         <button onClick={onDelete} style={tkBtn}>削除</button>
         <button disabled={!can} onClick={() => onSave({
-          alterId, text: text.trim(), image: img ? img.src : null, imgW: img ? img.w : null, imgH: img ? img.h : null,
+          alterId, text: text.trim(), ...packTalkImages(pics),
           ts: tsChanged ? parsed : m.ts,
         }, tsChanged && resort)} style={{ ...tkBtnMain, opacity: can ? 1 : 0.4 }}>保存</button>
         <button onClick={onClose} style={tkBtn}>キャンセル</button>
@@ -1328,7 +1454,7 @@ async function renderTalkImages({ room, title, list, byId, liveById }) {
   const canvas = document.createElement("canvas");
   const ctx = canvas.getContext("2d");
   const srcs = new Set();
-  list.forEach(m => { if (m.image) srcs.add(m.image); const w = talkWho(byId, m.alterId); if (w.image && !st.hideIcon) srcs.add(w.image); });
+  list.forEach(m => { imagesOf(m).forEach(x => srcs.add(x.src)); const w = talkWho(byId, m.alterId); if (w.image && !st.hideIcon) srcs.add(w.image); });
   const imgs = {};
   for (const s of srcs) imgs[s] = await loadImg(s);
 
@@ -1359,9 +1485,16 @@ async function renderTalkImages({ room, title, list, byId, liveById }) {
       q = { who: qw, lines: ql, h: qlh * (ql.length + 1) };
       h += q.h + (lines.length ? 6 : 0);
     }
-    if (m.image && imgs[m.image]) {
-      const el = imgs[m.image], s = Math.min(1, (maxInner + 26) / el.width);
-      im = { el, w: el.width * s, h: el.height * s };
+    const els = imagesOf(m).map(x => imgs[x.src]).filter(Boolean);
+    if (els.length === 1) {
+      const s = Math.min(1, (maxInner + 26) / els[0].width), w1 = els[0].width * s, h1 = els[0].height * s;
+      im = { w: w1, h: h1, cells: [{ el: els[0], x: 0, y: 0, w: w1, h: h1 }] };
+    } else if (els.length) { // 画面と同じ並べ方
+      const n = els.length, w1 = Math.min(260, maxInner + 26), c = (w1 - 4) / 2, h1 = n === 2 ? w1 / 2 : w1;
+      im = { w: w1, h: h1, cells: els.map((el, i) => {
+        const k = n === 3 && i ? i * 2 - 1 : i; // 3枚のときは左に1枚、右に2枚
+        return { el, x: (k % 2) * (c + 4), y: k > 1 ? c + 4 : 0, w: c, h: n === 2 || (n === 3 && !i) ? h1 : c };
+      }) };
     }
     h += lines.length * lh;
     const px = 13, py = 9, hasBubble = !!(lines.length || q);
@@ -1442,7 +1575,11 @@ async function renderTalkImages({ room, title, list, byId, liveById }) {
         if (b.im) {
           const iyy = imageFirst || !b.bh ? ty : ty + b.bh + 5;
           ctx.save(); roundRect(ctx, at(b.im.w), iyy, b.im.w, b.im.h, 12); ctx.clip();
-          ctx.drawImage(b.im.el, at(b.im.w), iyy, b.im.w, b.im.h); ctx.restore();
+          b.im.cells.forEach(({ el, x, y: cy, w, h }) => { // はみ出す分は中央で切り抜く
+            const s = Math.max(w / el.width, h / el.height), sw = w / s, sh = h / s;
+            ctx.drawImage(el, (el.width - sw) / 2, (el.height - sh) / 2, sw, sh, at(b.im.w) + x, iyy + cy, w, h);
+          });
+          ctx.restore();
         }
         const { bg, border, fg } = talkBubble(room, m.alterId, who);
         const bx = at(b.bw);
@@ -1489,7 +1626,7 @@ function talkToText({ list, byId, format, withTime, title }) {
     if (withTime && k !== day) { if (day) out.push(""); out.push(`【${formatDateLabel(k)}】`); }
     day = k;
     const name = talkWho(byId, m.alterId).name;
-    const body = [m.image ? "［画像］" : "", m.text].filter(Boolean).join("\n");
+    const body = [m.image ? (imagesOf(m).length > 1 ? `［画像${imagesOf(m).length}枚］` : "［画像］") : "", m.text].filter(Boolean).join("\n");
     out.push((withTime ? formatTime(m.ts) + " " : "") + (format === "script" ? `${name}「${body}」` : `${name}：${body}`));
   });
   return out.join("\n");
@@ -1740,8 +1877,8 @@ function TalkRoom({ room, msgs, alters, byId, jump, setTalk, onBack, onSettings,
   }
 
   const tapRef = useRef(null);
-  tapRef.current = (id, rect) => {
-    if (!mode) { setAction({ id, rect }); return; }
+  tapRef.current = (id, rect, pic) => { // pic: 画像をタップしたときは何枚目か
+    if (!mode) { setAction({ id, rect, pic }); return; }
     if (mode.type !== "pick") return;
     if (!mode.a) { setMode({ type: "pick", a: id }); return; }
     const x = msgs.findIndex(m => m.id === mode.a), y = msgs.findIndex(m => m.id === id);
@@ -1750,7 +1887,7 @@ function TalkRoom({ room, msgs, alters, byId, jump, setTalk, onBack, onSettings,
   };
   const goRef = useRef(null);
   goRef.current = goTo;
-  const onTap = React.useCallback((id, rect) => tapRef.current(id, rect), []);
+  const onTap = React.useCallback((id, rect, pic) => tapRef.current(id, rect, pic), []);
   const onQuoteTap = React.useCallback(id => goRef.current(id), []);
 
   const menuRow = { display: "block", width: "100%", textAlign: "left", border: "none", background: "transparent", color: "#2d2a3a", padding: "12px 16px", fontSize: 14, cursor: "pointer", fontFamily: "inherit" };
@@ -1832,7 +1969,7 @@ function TalkRoom({ room, msgs, alters, byId, jump, setTalk, onBack, onSettings,
             ["引用", () => { setQuoteId(actionMsg.id); setFocusKey(n => n + 1); }],
             ["編集", () => setEditId(actionMsg.id)],
             msgs.length > 1 && ["移動", () => setMode({ type: "move", id: actionMsg.id })],
-            actionMsg.image && ["画像を大きく表示", () => setViewImage(actionMsg.image)],
+            actionMsg.image && ["画像を大きく表示", () => setViewImage({ images: imagesOf(actionMsg), start: action.pic || 0 })],
             ["削除", () => setDeleteId(actionMsg.id)],
           ]} />
       )}
@@ -1847,9 +1984,7 @@ function TalkRoom({ room, msgs, alters, byId, jump, setTalk, onBack, onSettings,
           onPickRange={() => { setExporting(false); setMode({ type: "pick", a: null }); }} onClearRange={() => setRange(null)} onClose={() => { setExporting(false); setRange(null); }} />
       )}
       {viewImage && (
-        <div onClick={() => setViewImage(null)} style={{ position: "fixed", inset: 0, background: "#000000dd", zIndex: 950, display: "flex", alignItems: "center", justifyContent: "center" }}>
-          <img src={viewImage} alt="" style={{ maxWidth: "100%", maxHeight: "100%" }} />
-        </div>
+        <ImageViewer {...viewImage} onClose={() => setViewImage(null)} />
       )}
     </div>
   );
@@ -2054,7 +2189,7 @@ function App() {
   const [loadError, setLoadError] = useState(false);
   const [draft, setDraft] = useState("");
   const [draftTags, setDraftTags] = useState("");
-  const [draftImage, setDraftImage] = useState(null);
+  const draftImages = useImages([], 800, 0.4);
   const [quoting, setQuoting] = useState(null); // post being quoted
   const [pollEnabled, setPollEnabled] = useState(false);
   const [pollOptions, setPollOptions] = useState(["", ""]);
@@ -2074,7 +2209,8 @@ function App() {
   const [editingPostId, setEditingPostId] = useState(null);
   const [editPostDraft, setEditPostDraft] = useState("");
   const [editPostTags, setEditPostTags] = useState("");
-  const [editPostImage, setEditPostImage] = useState(null);
+  const editImages = useImages([], 800, 0.4);
+  const [viewer, setViewer] = useState(null); // 大きく表示している画像 { images, start }
   const [postMenuOpenId, setPostMenuOpenId] = useState(null);
   const [confirmEmpty, setConfirmEmpty] = useState(false); // ごみ箱を空にする確認
   const [confirmClearAll, setConfirmClearAll] = useState(false);
@@ -2139,7 +2275,7 @@ function App() {
         const w = talkWho(talkById, m.alterId);
         return {
           id: m.id, kind: "talk", roomId: r.id, roomName, named, alterId: m.alterId, alterName: w.name, alterColor: w.color, alterEmoji: w.emoji,
-          content: m.text || "", image: m.image || null, tags: [], ts: m.ts, bookmarked: !!m.bookmarked,
+          content: m.text || "", image: m.image || null, more: m.more, tags: [], ts: m.ts, bookmarked: !!m.bookmarked,
         };
       });
     });
@@ -2151,7 +2287,7 @@ function App() {
       out.push({
         id: p.id, kind: "post", postId: p.id, replyId: null,
         alterId: p.alterId, alterName: p.alterName, alterColor: p.alterColor, alterEmoji: p.alterEmoji,
-        content: p.content, image: p.image || null, tags: p.tags || [], ts: p.ts, bookmarked: !!p.bookmarked,
+        content: p.content, image: p.image || null, more: p.more, tags: p.tags || [], ts: p.ts, bookmarked: !!p.bookmarked,
         isSwitch: !!p.isSwitch, hasPoll: !!p.poll, poll: p.poll || null,
       });
       (p.replies || []).forEach(r => {
@@ -2214,7 +2350,8 @@ function App() {
       if (saved) {
         if (saved.draft) setDraft(saved.draft);
         if (saved.draftTags) setDraftTags(saved.draftTags);
-        if (saved.draftImage) setDraftImage(saved.draftImage);
+        const pics = Array.isArray(saved.draftImages) ? saved.draftImages : [{ src: saved.draftImage }]; // v4.2までは1枚だけ
+        draftImages.reset(objs(pics).filter(x => asImage(x.src)).slice(0, MAX_IMAGES));
         if (isObj(saved.quoting)) setQuoting(cleanPost({ quoteOf: saved.quoting }).quoteOf);
         if (saved.pollEnabled) setPollEnabled(true);
         if (Array.isArray(saved.pollOptions) && saved.pollOptions.length >= 2) setPollOptions(saved.pollOptions.map(asText));
@@ -2230,14 +2367,14 @@ function App() {
     const text = { activeAlterId, draft, draftTags, pollEnabled, pollOptions };
     const put = o => localStorage.setItem(DRAFT_KEY, JSON.stringify(o));
     try {
-      if (draft || draftTags || draftImage || quoting || pollEnabled || activeAlterId) {
-        try { put({ ...text, draftImage, quoting }); }
-        catch { put({ ...text, quoting: quoting && { ...quoting, image: null } }); }
+      if (draft || draftTags || draftImages.list.length || quoting || pollEnabled || activeAlterId) {
+        try { put({ ...text, draftImages: draftImages.list, quoting }); }
+        catch { put({ ...text, quoting: quoting && { ...quoting, image: null, more: [] } }); }
       } else {
         localStorage.removeItem(DRAFT_KEY);
       }
     } catch {}
-  }, [draft, draftTags, draftImage, quoting, pollEnabled, pollOptions, activeAlterId, loaded]);
+  }, [draft, draftTags, draftImages.list, quoting, pollEnabled, pollOptions, activeAlterId, loaded]);
 
   // Purge trash items older than 1 day (checked when trash changes)
   useEffect(() => {
@@ -2282,7 +2419,7 @@ function App() {
     const p = editingPostId && posts.find(x => x.id === editingPostId), a = editingId && alters.find(x => x.id === editingId);
     const r = editingReplyKey && posts.flatMap(x => (x.replies || []).map(y => [`${x.id}-${y.id}`, y])).find(x => x[0] === editingReplyKey);
     unsaved.current = {
-      post: !!p && (editPostDraft !== p.content || editPostTags !== (p.tags || []).join(" ") || editPostImage !== (p.image || null)),
+      post: !!p && (editPostDraft !== p.content || editPostTags !== (p.tags || []).join(" ") || editImages.busy || !sameImages(editImages.list, imagesOf(p))),
       reply: !!replyingTo && !!replyDraft.trim(),
       editReply: !!r && editReplyDraft !== r[1].content,
       member: !!a && !!editForm && ["name", "color", "emoji", "bio", "image"].some(k => (editForm[k] || "") !== (a[k] || "")),
@@ -2395,7 +2532,7 @@ function App() {
 
 
   const pollShort = pollEnabled && pollOptions.filter(t => t.trim()).length < 2;
-  const canPost = !!activeAlter && !pollShort && !!(draft.trim() || draftImage || quoting || pollEnabled);
+  const canPost = !!activeAlter && !pollShort && !draftImages.busy && !!(draft.trim() || draftImages.list.length || quoting || pollEnabled);
   function post() {
     if (!canPost) return;
     const tags = draftTags.split(/[,\s、]+/).map(t => t.trim()).filter((t, i, a) => t && a.indexOf(t) === i);
@@ -2406,7 +2543,7 @@ function App() {
       alterColor: activeAlter.color,
       alterEmoji: activeAlter.emoji,
       content: draft.trim(),
-      image: draftImage || null,
+      ...packImages(draftImages.list),
       tags,
       ts: Date.now(),
       replies: [],
@@ -2426,7 +2563,7 @@ function App() {
     setPosts(prev => [newPost, ...prev]);
     setDraft("");
     setDraftTags("");
-    setDraftImage(null);
+    draftImages.reset();
     setQuoting(null);
     setPollEnabled(false);
     setPollOptions(["", ""]);
@@ -2463,41 +2600,6 @@ function App() {
     }
     setEditingSwitchId(null);
     setSwitchTsDraft("");
-  }
-
-  function handleImageFile(file, setter) {
-    if (!file) return;
-    if (file.type && !file.type.startsWith("image/")) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        // Downscale large images while keeping quality high (avoid visible artifacts)
-        const maxDim = 800;
-        let { width, height } = img;
-        if (width > maxDim || height > maxDim) {
-          const scale = maxDim / Math.max(width, height);
-          width = Math.round(width * scale);
-          height = Math.round(height * scale);
-        }
-        const canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext("2d");
-        ctx.fillStyle = "#ffffff"; // 透過部分が黒くならないように
-        ctx.fillRect(0, 0, width, height);
-        ctx.drawImage(img, 0, 0, width, height);
-        setter(canvas.toDataURL("image/jpeg", 0.4));
-      };
-      img.onerror = () => {
-        alert("この写真は読み込めませんでした。iPhoneのHEIC形式などが原因のことがあります。別の写真か、スクリーンショットを撮ってそれを選んでみてください。");
-      };
-      img.src = reader.result;
-    };
-    reader.onerror = () => {
-      alert("この写真を読み込めませんでした。別の写真を選んでみてください。");
-    };
-    reader.readAsDataURL(file);
   }
 
   // Open the in-app circular cropper for an icon image; onDone receives the cropped data URL
@@ -2612,6 +2714,7 @@ function App() {
       alterEmoji: src.alterEmoji,
       content: src.content,
       image: src.image || null,
+      more: src.more || [],
       poll: src.poll || null,
       ts: src.ts,
     });
@@ -2635,7 +2738,7 @@ function App() {
     setEditingPostId(p.id);
     setEditPostDraft(p.content);
     setEditPostTags((p.tags || []).join(" "));
-    setEditPostImage(p.image || null);
+    editImages.reset(imagesOf(p));
     setReplyingTo(null);
     setPostMenuOpenId(null);
   }
@@ -2644,11 +2747,11 @@ function App() {
     setEditingPostId(null);
     setEditPostDraft("");
     setEditPostTags("");
-    setEditPostImage(null);
+    editImages.reset();
   }
 
   function canSavePost(p) {
-    return !!p && !!(editPostDraft.trim() || editPostImage || p.quoteOf || p.poll);
+    return !!p && !editImages.busy && !!(editPostDraft.trim() || editImages.list.length || p.quoteOf || p.poll);
   }
 
   function saveEditPost() {
@@ -2656,7 +2759,7 @@ function App() {
     if (!canSavePost(target)) return;
     const tags = editPostTags.split(/[,\s、]+/).map(t => t.trim()).filter((t, i, a) => t && a.indexOf(t) === i);
     setPosts(prev => prev.map(p => p.id === editingPostId
-      ? { ...p, content: editPostDraft.trim(), tags, image: editPostImage || null }
+      ? { ...p, content: editPostDraft.trim(), tags, ...packImages(editImages.list) }
       : p));
     cancelEditPost();
   }
@@ -2733,6 +2836,7 @@ function App() {
 
   function startEdit(alter) {
     if (!discardOk(unsaved.current.member)) return;
+    setConfirmDeleteAlterId(null);
     setEditingId(alter.id);
     setEditForm({ ...alter });
   }
@@ -2748,6 +2852,7 @@ function App() {
   }
 
   function cancelEdit() {
+    setConfirmDeleteAlterId(null);
     setEditingId(null);
     setEditForm(null);
   }
@@ -2788,6 +2893,7 @@ function App() {
     setEditingId(null);
     setEditForm(null);
     setConfirmDeleteAlterId(null);
+    setSelectedMember(id => id === alterId ? null : id); // 検索で選んでいたら外す
   }
 
   function restoreMemberFromTrash(memberId) {
@@ -2809,7 +2915,7 @@ function App() {
 
   function reloadApp() {
     if (saveError && !window.confirm("最新の内容をまだ保存できていません。更新すると失われます。続けますか？")) return;
-    if (discardOk(Object.values(unsaved.current).some(Boolean))) window.location.reload();
+    if (discardOk(Object.values(unsaved.current).some(Boolean) || Object.keys(heldImages).length > 0 || (showAdd && !!addForm.name.trim()))) window.location.reload();
   }
 
   function markBackedUp() {
@@ -2911,7 +3017,7 @@ function App() {
     setActiveAlterId(null);
     setTrash([]);
     setMenu(DEFAULT_MENU);
-    setDraft(""); setDraftTags(""); setDraftImage(null); setQuoting(null);
+    setDraft(""); setDraftTags(""); draftImages.reset(); setQuoting(null);
     setPollEnabled(false); setPollOptions(["", ""]);
     setReplyingTo(null); setReplyDraft("");
     cancelEditPost(); cancelEditReply();
@@ -3023,6 +3129,7 @@ function App() {
         />
       )}
       <TalkLayer store={talkStore} alters={alters} byId={talkById} open={talkOpen} setOpen={setTalkOpen} sheet={talkSheet} setSheet={setTalkSheet} saveNote={saveError ? <SaveErrorNote onBackup={downloadBackup} /> : null} />
+      {viewer && <ImageViewer {...viewer} onClose={() => setViewer(null)} />}
       {confirmEmpty && (
         <ConfirmDelete note="中身をすべて消します。元に戻せません" onClose={() => setConfirmEmpty(false)} onDelete={() => { emptyTrash(); setConfirmEmpty(false); }} />
       )}
@@ -3229,16 +3336,7 @@ function App() {
               fontFamily: "inherit", boxSizing: "border-box",
             }}
           />
-          {draftImage && (
-            <div style={{ position: "relative", display: "inline-block", marginTop: 8, marginBottom: 4 }}>
-              <img src={draftImage} alt="" style={{ maxWidth: "100%", maxHeight: 240, borderRadius: 12, display: "block" }} />
-              <button onClick={() => setDraftImage(null)} style={{
-                position: "absolute", top: 8, right: 8, width: 28, height: 28, borderRadius: "50%",
-                border: "none", background: "#00000099", color: "#fff", fontSize: 16, cursor: "pointer",
-                display: "flex", alignItems: "center", justifyContent: "center",
-              }}>×</button>
-            </div>
-          )}
+          <PickedImages images={draftImages} />
           {quoting && (
             <div style={{ position: "relative", marginTop: 8, border: "none", borderRadius: 12, padding: "10px 12px", background: "#ffffff" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 4 }}>
@@ -3246,7 +3344,7 @@ function App() {
                 <span style={{ fontSize: 10, color: "#00000033" }}>{formatDateLabel(dateKey(quoting.ts))} {formatTime(quoting.ts)}</span>
               </div>
               {quoting.content && <div style={{ fontSize: 12, lineHeight: 1.5, color: "#3a3548", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{quoting.content}</div>}
-              {quoting.image && <img src={quoting.image} alt="" style={{ maxWidth: "100%", maxHeight: 120, borderRadius: 8, marginTop: 6, display: "block" }} />}
+              <ImageGrid images={imagesOf(quoting)} maxHeight={120} radius={8} style={{ marginTop: 6 }} />
               {quoting.poll && <PollView poll={quoting.poll} alters={alters} />}
               <button onClick={() => setQuoting(null)} style={{
                 position: "absolute", top: 6, right: 6, width: 22, height: 22, borderRadius: "50%",
@@ -3283,14 +3381,7 @@ function App() {
           )}
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 8 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <label style={{
-                display: "flex", alignItems: "center", gap: 6, cursor: "pointer",
-                fontSize: 12, color: "#00000077", marginLeft: 6,
-              }}>
-                <span style={{ padding: "4px 10px", borderRadius: 14, border: "1px solid #00000018" }}>画像</span>
-                <input type="file" accept="image/*" style={{ display: "none" }}
-                  onChange={e => { handleImageFile(e.target.files[0], setDraftImage); e.target.value = ""; }} />
-              </label>
+              <ImageButton images={draftImages} style={{ fontSize: 12, color: "#00000077", marginLeft: 6, padding: "4px 10px", borderRadius: 14, border: "1px solid #00000018" }} />
               <button onClick={() => setPollEnabled(v => !v)} style={{
                 padding: "4px 10px", borderRadius: 14, fontSize: 12, cursor: "pointer", fontFamily: "inherit",
                 border: "1px solid #00000018", background: pollEnabled ? "#ffffff" : "transparent", color: "#00000077",
@@ -3332,7 +3423,7 @@ function App() {
               <Frozen key={p.id} deps={[
                 p, alters, activeAlterId, postMenuOpenId === p.id,
                 editingSwitchId === p.id ? switchTsDraft : null,
-                editingPostId === p.id ? editPostDraft : null, editingPostId === p.id ? editPostTags : null, editingPostId === p.id ? editPostImage : null,
+                editingPostId === p.id ? editPostDraft : null, editingPostId === p.id ? editPostTags : null, editingPostId === p.id ? editImages.list : null, editingPostId === p.id && editImages.busy,
                 replyingTo === p.id ? replyDraft : null, replyingTo === p.id ? replyAlterId : null,
                 (p.replies || []).some(r => replyMenuOpenKey === `${p.id}-${r.id}`) ? replyMenuOpenKey : null,
                 (p.replies || []).some(r => editingReplyKey === `${p.id}-${r.id}`) ? editingReplyKey + editReplyDraft : null,
@@ -3501,27 +3592,9 @@ function App() {
                             fontFamily: "inherit", marginTop: 6,
                           }}
                         />
-                        {editPostImage && (
-                          <div style={{ position: "relative", display: "inline-block", marginTop: 8 }}>
-                            <img src={editPostImage} alt="" style={{ maxWidth: "100%", maxHeight: 240, borderRadius: 12, display: "block" }} />
-                            <button onClick={() => setEditPostImage(null)} style={{
-                              position: "absolute", top: 8, right: 8, width: 28, height: 28, borderRadius: "50%",
-                              border: "none", background: "#00000099", color: "#fff", fontSize: 16, cursor: "pointer",
-                              display: "flex", alignItems: "center", justifyContent: "center",
-                            }}>×</button>
-                          </div>
-                        )}
+                        <PickedImages images={editImages} />
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 8 }}>
-                          <label style={{
-                            display: "flex", alignItems: "center", gap: 6, cursor: "pointer",
-                            fontSize: 12, color: "#00000077",
-                          }}>
-                            <span style={{ padding: "4px 10px", borderRadius: 14, border: "1px solid #00000018" }}>
-                              {editPostImage ? "画像を変更" : "画像を追加"}
-                            </span>
-                            <input type="file" accept="image/*" style={{ display: "none" }}
-                              onChange={e => { handleImageFile(e.target.files[0], setEditPostImage); e.target.value = ""; }} />
-                          </label>
+                          <ImageButton images={editImages} label={editImages.list.length ? "画像" : "画像を追加"} style={{ fontSize: 12, color: "#00000077", padding: "4px 10px", borderRadius: 14, border: "1px solid #00000018" }} />
                           <div style={{ display: "flex", gap: 8 }}>
                             <button onClick={() => setConfirmDeletePostId(p.id)} style={{
                               padding: "6px 14px", borderRadius: 16, border: "1px solid #00000014",
@@ -3543,9 +3616,7 @@ function App() {
                     ) : (
                       <React.Fragment>
                         <div style={{ fontSize: 14, lineHeight: 1.8, color: "#3a3548", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{p.content}</div>
-                        {p.image && (
-                          <img src={p.image} alt="" style={{ maxWidth: "100%", maxHeight: 320, borderRadius: 12, marginTop: 8, display: "block" }} />
-                        )}
+                        <ImageGrid images={imagesOf(p)} maxHeight={320} radius={12} style={{ marginTop: 8 }} onOpen={i => setViewer({ images: imagesOf(p), start: i })} />
                         {p.tags && p.tags.length > 0 && (
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
                             {p.tags.map(t => (
@@ -3562,9 +3633,7 @@ function App() {
                             {p.quoteOf.content && (
                               <div style={{ fontSize: 13, lineHeight: 1.6, color: "#3a3548", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{p.quoteOf.content}</div>
                             )}
-                            {p.quoteOf.image && (
-                              <img src={p.quoteOf.image} alt="" style={{ maxWidth: "100%", maxHeight: 180, borderRadius: 8, marginTop: 6, display: "block" }} />
-                            )}
+                            <ImageGrid images={imagesOf(p.quoteOf)} maxHeight={180} radius={8} style={{ marginTop: 6 }} onOpen={i => setViewer({ images: imagesOf(p.quoteOf), start: i })} />
                             {p.quoteOf.poll && <PollView poll={p.quoteOf.poll} alters={alters} />}
                           </div>
                         )}
@@ -3945,9 +4014,7 @@ function App() {
                     {e.content && (
                       <div style={{ fontSize: 13, lineHeight: 1.7, color: "#3a3548", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{e.content}</div>
                     )}
-                    {e.image && (
-                      <img src={e.image} alt="" style={{ maxWidth: "100%", maxHeight: 200, borderRadius: 10, marginTop: 6, display: "block" }} />
-                    )}
+                    <ImageGrid images={imagesOf(e)} maxHeight={200} radius={10} style={{ marginTop: 6 }} />
                     {e.tags && e.tags.length > 0 && (
                       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
                         {e.tags.map(t => (
@@ -4007,9 +4074,7 @@ function App() {
                     {e.content && (
                       <div style={{ fontSize: 13, lineHeight: 1.7, color: "#3a3548", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{e.content}</div>
                     )}
-                    {e.image && (
-                      <img src={e.image} alt="" style={{ maxWidth: "100%", maxHeight: 200, borderRadius: 10, marginTop: 6, display: "block" }} />
-                    )}
+                    <ImageGrid images={imagesOf(e)} maxHeight={200} radius={10} style={{ marginTop: 6 }} />
                     {e.tags && e.tags.length > 0 && (
                       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
                         {e.tags.map(t => (
@@ -4139,7 +4204,7 @@ function App() {
                           ) : (
                             <React.Fragment>
                               {tp.content && <div style={{ fontSize: 13, lineHeight: 1.7, color: "#3a3548", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{tp.content}</div>}
-                              {tp.image && <img src={tp.image} alt="" style={{ maxWidth: "100%", maxHeight: 160, borderRadius: 10, marginTop: 6, display: "block" }} />}
+                              <ImageGrid images={imagesOf(tp)} maxHeight={160} radius={10} style={{ marginTop: 6 }} />
                             </React.Fragment>
                           )}
                           <div style={{ fontSize: 10, color: "#00000033", marginTop: 6 }}>{fmtExpire(entry.deletedAt)}</div>
