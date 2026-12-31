@@ -50,13 +50,13 @@ const {
 } = React;
 const STORAGE_KEY = "jinkaku-sns-v1"; // legacy localStorage key (for migration)
 const DRAFT_KEY = "jinkaku-sns-draft"; // localStorage key for in-progress compose + active member
-const APP_VERSION = "4.10"; // user-facing version, shown under 概要; bump on each update
+const APP_VERSION = "4.12"; // user-facing version, shown under 概要; bump on each update
 const LAST_BACKUP_KEY = "jinkaku-sns-last-backup"; // localStorage: timestamp of last file export
 const BACKUP_REMIND_DAYS = 7; // remind to export a backup after this many days
 const PALETTE = ["#a89ce0", "#8fbce8", "#7fd1bf", "#f3a8b8", "#f5cf8f", "#f3b0d4", "#8fd6de", "#b3d98f", "#f5c19a", "#cfa8e0"];
 const DEFAULT_STATS_ORDER = ["yearly", "monthly", "members", "timeofday", "weekday"];
 const PIE_KEYS = ["yearly", "members", "timeofday", "weekday"]; // 円グラフにできる項目。日別は最大31区切りになり読み取れないため棒だけ
-const PIE_COLORS = ["#c9cf8a", "#f3b0d4", "#b3d98f", "#cfa8e0", "#f5cf8f", "#8fd6de", "#a89ce0", "#7fd1bf", "#a3b4d9", "#f5c19a", "#8fbce8", "#f3a8b8"]; // 隣どうしが見分けやすい並び（色覚の違いも考慮）
+const PIE_COLORS = ["#cddd87", "#f3b0d4", "#b3d98f", "#cfa8e0", "#f5cf8f", "#8fd6de", "#a89ce0", "#7fd1bf", "#a3b4d9", "#f5c19a", "#8fbce8", "#f3a8b8"]; // 隣どうしが見分けやすい並び（色覚の違いも考慮）
 const TIME_COLORS = ["#f7dc86", "#93d5ee", "#6c96dc", "#3d4a85"]; // 朝=黄 昼=水色 夜=青 深夜=紺
 const DAY_COLORS = {
   many: "#f5ab70",
