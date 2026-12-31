@@ -1,7 +1,7 @@
 // App shell cache — bump this string to ship an update.
-const CACHE = "jinkaku-sns-v237";
-// Stable cache for the large CDN libraries. Kept across app updates so React /
-// Babel are downloaded only once, not on every version bump.
+const CACHE = "jinkaku-sns-v238";
+// Stable cache for the large CDN libraries. Kept across app updates so React
+// is downloaded only once, not on every version bump.
 const LIB_CACHE = "jinkaku-libs-v1";
 
 const APP_ASSETS = [
@@ -14,8 +14,7 @@ const APP_ASSETS = [
 
 const LIB_ASSETS = [
   "https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js",
-  "https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js",
-  "https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"
+  "https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"
 ];
 
 // 起動に必要なもの（HTMLとライブラリ）が全部そろったときだけインストール完了とする。
@@ -41,6 +40,10 @@ self.addEventListener("activate", e => {
       .then(keys => Promise.all(
         keys.filter(k => (k.startsWith("jinkaku-sns-") && k !== CACHE) || (k.startsWith("jinkaku-libs-") && k !== LIB_CACHE)).map(k => caches.delete(k))
       ))
+      // v4.4まで使っていた変換用ライブラリ（約2.8MB）の控えを片付ける
+      .then(() => caches.open(LIB_CACHE))
+      .then(c => c.delete("https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"))
+      .catch(() => {})
       .then(() => self.clients.claim())
   );
 });
