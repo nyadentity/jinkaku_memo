@@ -51,8 +51,9 @@ const {
 } = React;
 const STORAGE_KEY = "jinkaku-sns-v1"; // legacy localStorage key (for migration)
 const GROUP_KEY = "jinkaku-selected-group"; // タイムラインで選択中のグループ（端末ごと）
+const VIEW_GROUP_KEY = "jinkaku-member-view-group"; // メンバー画面で一覧を出しているグループ（端末ごと）
 const DRAFT_KEY = "jinkaku-sns-draft"; // localStorage key for in-progress compose + active member
-const APP_VERSION = "4.22"; // user-facing version, shown under 概要; bump on each update
+const APP_VERSION = "4.27"; // user-facing version, shown under 概要; bump on each update
 const LAST_BACKUP_KEY = "jinkaku-sns-last-backup"; // localStorage: timestamp of last file export
 const BACKUP_REMIND_DAYS = 7; // remind to export a backup after this many days
 const PALETTE = ["#a89ce0", "#8fbce8", "#7fd1bf", "#f3a8b8", "#f5cf8f", "#f3b0d4", "#8fd6de", "#b3d98f", "#f5c19a", "#cfa8e0"];
@@ -2432,13 +2433,26 @@ function readDrafts() {
 const heldImages = {}; // 送信前の画像の並び。ルームを出入りしても残す（アプリを閉じると消える）
 const DISCARD_TEXT = "書きかけの内容があります。破棄して続けますか？";
 let showAsk = null; // AskLayerが画面にあるあいだだけ入る
-const ask = (text, yes, run) => {
+const ask = (text, yes, run) => askMany(text, [[yes, run]]);
+const askMany = (text, choices) => {
   if (showAsk) showAsk({
     text,
-    yes,
-    run
+    choices
   });
-};
+}; // choices: [[ボタンの文字, 押したときの処理]]
+const isHiddenWho = a => !!(a.archived && a.hidePosts);
+// 投稿を残さずアーカイブした人の投稿と返信を、画面に出す一覧から除く（保存データはそのまま）
+function visiblePosts(posts, alters) {
+  const ids = new Set(alters.filter(isHiddenWho).map(a => a.id));
+  if (!ids.size) return posts;
+  return posts.filter(p => !ids.has(p.alterId)).map(p => (p.replies || []).some(r => ids.has(r.alterId)) ? {
+    ...p,
+    replies: p.replies.filter(r => !ids.has(r.alterId))
+  } : p);
+}
+function visibleMsgs(list, byId) {
+  return list.some(m => byId[m.alterId] && isHiddenWho(byId[m.alterId])) ? list.filter(m => !(byId[m.alterId] && isHiddenWho(byId[m.alterId]))) : list;
+}
 const ifDiscard = (dirty, run) => {
   if (dirty) ask(DISCARD_TEXT, "破棄する", run);else run();
 };
@@ -2481,23 +2495,38 @@ function AskLayer() {
       fontSize: 13,
       color: "#2d2a3a",
       lineHeight: 1.7,
-      marginBottom: 18
+      marginBottom: 18,
+      whiteSpace: "pre-line"
     }
   }, q.text), /*#__PURE__*/React.createElement("div", {
     style: {
       display: "flex",
+      flexDirection: q.choices.length > 1 ? "column" : "row",
+      alignItems: "center",
       justifyContent: "center",
       gap: 8
     }
-  }, /*#__PURE__*/React.createElement("button", {
-    onClick: () => {
-      setQ(null);
-      q.run();
-    },
-    style: tkBtnMain
-  }, q.yes), /*#__PURE__*/React.createElement("button", {
+  }, q.choices.map(_ref25 => {
+    let [label, run] = _ref25;
+    return /*#__PURE__*/React.createElement("button", {
+      key: label,
+      onClick: () => {
+        setQ(null);
+        run();
+      },
+      style: q.choices.length > 1 ? {
+        ...tkBtnMain,
+        width: "100%",
+        padding: "10px 14px"
+      } : tkBtnMain
+    }, label);
+  }), /*#__PURE__*/React.createElement("button", {
     onClick: () => setQ(null),
-    style: tkBtn
+    style: q.choices.length > 1 ? {
+      ...tkBtn,
+      width: "100%",
+      padding: "10px 14px"
+    } : tkBtn
   }, "戻る"))));
 }
 const packTalkImages = list => ({
@@ -2505,7 +2534,7 @@ const packTalkImages = list => ({
   imgW: list[0] ? list[0].w : null,
   imgH: list[0] ? list[0].h : null
 });
-function TalkComposer(_ref25) {
+function TalkComposer(_ref26) {
   let {
     room,
     speakers,
@@ -2517,7 +2546,7 @@ function TalkComposer(_ref25) {
     onNoteClose,
     kb,
     focusKey
-  } = _ref25;
+  } = _ref26;
   const [text, setText] = useState(() => readDrafts()[room.id] || "");
   const images = useImages(() => heldImages[room.id] || [], 1000, 0.7),
     pics = images.list;
@@ -2696,14 +2725,14 @@ function TalkComposer(_ref25) {
     }
   }, "送信")));
 }
-function TalkEditSheet(_ref26) {
+function TalkEditSheet(_ref27) {
   let {
     m,
     speakers,
     onSave,
     onDelete,
     onClose
-  } = _ref26;
+  } = _ref27;
   const origTs = tsToLocalInput(m.ts);
   const [alterId, setAlterId] = useState(m.alterId);
   const [text, setText] = useState(m.text || "");
@@ -2815,15 +2844,16 @@ function TalkEditSheet(_ref26) {
 }
 
 // ---- ルームの作成・設定 ----
-function TalkRoomSheet(_ref27) {
+function TalkRoomSheet(_ref28) {
   let {
     room,
     isNew,
     alters,
+    groups,
     onSave,
     onDelete,
     onClose
-  } = _ref27;
+  } = _ref28;
   const [f, setF] = useState(room);
   const [tab, setTab] = useState("members");
   const [confirming, setConfirming] = useState(false);
@@ -2840,6 +2870,18 @@ function TalkRoomSheet(_ref27) {
     [key]: p[key].includes(id) ? p[key].filter(x => x !== id) : [...p[key], id]
   }));
   const members = alters.filter(a => f.memberIds.includes(a.id));
+  const [groupId, setGroupId] = useState(null); // 参加者の一覧を絞るグループ
+  const group = groups.find(g => g.id === groupId);
+  const pool = alters.filter(a => !a.archived || room.memberIds.includes(a.id)); // アーカイブした人は、すでに参加しているときだけ出す
+  const listed = group ? pool.filter(a => group.members.includes(a.id)) : pool;
+  const allIn = listed.every(a => f.memberIds.includes(a.id));
+  const toggleAll = () => setF(p => {
+    const ids = listed.map(a => a.id);
+    return {
+      ...p,
+      memberIds: allIn ? p.memberIds.filter(x => !ids.includes(x)) : [...p.memberIds, ...ids.filter(x => !p.memberIds.includes(x))]
+    };
+  });
   return /*#__PURE__*/React.createElement(TalkSheet, {
     title: isNew ? "新しいトーク" : "トークの設定",
     onClose: askDiscard(f !== room && JSON.stringify(f) !== JSON.stringify(room), onClose)
@@ -2867,7 +2909,47 @@ function TalkRoomSheet(_ref27) {
     style: tkField
   }), /*#__PURE__*/React.createElement("div", {
     style: tkLabel
-  }, "参加者（", members.length, "人）と表示する側"), alters.map(a => {
+  }, "参加者（", members.length, "人）と表示する側"), groups.length > 0 && /*#__PURE__*/React.createElement("div", {
+    className: "taps",
+    role: "group",
+    "aria-label": "グループから選ぶ",
+    style: {
+      display: "flex",
+      flexWrap: "wrap",
+      gap: 6,
+      marginBottom: 6
+    }
+  }, [{
+    id: null,
+    name: "すべて"
+  }, ...groups].map(g => /*#__PURE__*/React.createElement("button", {
+    key: g.id || "all",
+    onClick: () => setGroupId(g.id),
+    "aria-pressed": g.id === (group ? group.id : null),
+    style: {
+      ...tkChip(g.id === (group ? group.id : null)),
+      maxWidth: "100%"
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      overflow: "hidden",
+      textOverflow: "ellipsis"
+    }
+  }, g.name)))), group && (listed.length === 0 ? /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "#00000066",
+      padding: "10px 0"
+    }
+  }, "このグループにはメンバーがいません。") : /*#__PURE__*/React.createElement("div", {
+    style: {
+      textAlign: "right",
+      padding: "4px 0"
+    }
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: toggleAll,
+    style: tkBtn
+  }, allIn ? "この全員を外す" : "この全員を入れる"))), listed.map(a => {
     const on = f.memberIds.includes(a.id),
       r = f.rightIds.includes(a.id);
     return /*#__PURE__*/React.createElement("div", {
@@ -2908,7 +2990,12 @@ function TalkRoomSheet(_ref27) {
         textOverflow: "ellipsis",
         whiteSpace: "nowrap"
       }
-    }, a.name)), on && /*#__PURE__*/React.createElement("button", {
+    }, a.name, a.archived && /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 11,
+        color: "#00000055"
+      }
+    }, "（アーカイブ中）"))), on && /*#__PURE__*/React.createElement("button", {
       onClick: () => r && toggle("rightIds", a.id),
       "aria-label": `${a.name}を左に表示`,
       "aria-pressed": !r,
@@ -3031,8 +3118,8 @@ function TalkRoomSheet(_ref27) {
       display: "flex",
       gap: 6
     }
-  }, [["hideName", "名前"], ["hideIcon", "アイコン"], ["hideTime", "時刻"]].map(_ref28 => {
-    let [k, l] = _ref28;
+  }, [["hideName", "名前"], ["hideIcon", "アイコン"], ["hideTime", "時刻"]].map(_ref29 => {
+    let [k, l] = _ref29;
     return /*#__PURE__*/React.createElement("button", {
       key: k,
       "aria-pressed": !st[k],
@@ -3118,14 +3205,14 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 const TALK_IMAGE_H = 1400; // 書き出し画像1枚の高さの目安。超えたら次の画像に分ける
-async function renderTalkImages(_ref29) {
+async function renderTalkImages(_ref30) {
   let {
     room,
     title,
     list,
     byId,
     liveById
-  } = _ref29;
+  } = _ref30;
   const W = 390,
     PAD = 16,
     AV = 36,
@@ -3363,14 +3450,14 @@ async function renderTalkImages(_ref29) {
           ctx.save();
           roundRect(ctx, at(b.im.w), iyy, b.im.w, b.im.h, 12);
           ctx.clip();
-          b.im.cells.forEach(_ref30 => {
+          b.im.cells.forEach(_ref31 => {
             let {
               el,
               x,
               y: cy,
               w,
               h
-            } = _ref30;
+            } = _ref31;
             // はみ出す分は中央で切り抜く
             const s = Math.max(w / el.width, h / el.height),
               sw = w / s,
@@ -3433,14 +3520,14 @@ async function renderTalkImages(_ref29) {
     type
   };
 }
-function talkToText(_ref31) {
+function talkToText(_ref32) {
   let {
     list,
     byId,
     format,
     withTime,
     title
-  } = _ref31;
+  } = _ref32;
   const out = title ? [title, ""] : [];
   let day = null;
   list.forEach(m => {
@@ -3456,7 +3543,7 @@ function talkToText(_ref31) {
   });
   return out.join("\n");
 }
-function TalkExportSheet(_ref32) {
+function TalkExportSheet(_ref33) {
   let {
     room,
     title,
@@ -3466,7 +3553,7 @@ function TalkExportSheet(_ref32) {
     onPickRange,
     onClearRange,
     onClose
-  } = _ref32;
+  } = _ref33;
   const [kind, setKind] = useState("image");
   const [withTitle, setWithTitle] = useState(true);
   const [format, setFormat] = useState("script");
@@ -3687,7 +3774,7 @@ function TalkExportSheet(_ref32) {
 }
 
 // 発言をタップしたときのメニュー。右上のメニューと同じ形で、発言のすぐ下（入らなければ上）に出す
-function TalkMessageMenu(_ref33) {
+function TalkMessageMenu(_ref34) {
   let {
     title,
     rect,
@@ -3695,7 +3782,7 @@ function TalkMessageMenu(_ref33) {
     box,
     items,
     onClose
-  } = _ref33;
+  } = _ref34;
   const ref = useRef(null);
   const [top, setTop] = useState(null);
   React.useLayoutEffect(() => {
@@ -3745,8 +3832,8 @@ function TalkMessageMenu(_ref33) {
       textOverflow: "ellipsis",
       whiteSpace: "nowrap"
     }
-  }, title), items.filter(Boolean).map(_ref34 => {
-    let [label, fn] = _ref34;
+  }, title), items.filter(Boolean).map(_ref35 => {
+    let [label, fn] = _ref35;
     return /*#__PURE__*/React.createElement("button", {
       key: label,
       role: "menuitem",
@@ -3769,10 +3856,10 @@ function TalkMessageMenu(_ref33) {
     }, label);
   })));
 }
-function SaveErrorNote(_ref35) {
+function SaveErrorNote(_ref36) {
   let {
     onBackup
-  } = _ref35;
+  } = _ref36;
   return /*#__PURE__*/React.createElement("div", {
     role: "alert",
     style: {
@@ -3803,7 +3890,7 @@ function SaveErrorNote(_ref35) {
 }
 
 // ---- ルーム画面 ----
-function TalkRoom(_ref36) {
+function TalkRoom(_ref37) {
   let {
     room,
     msgs,
@@ -3814,7 +3901,7 @@ function TalkRoom(_ref36) {
     onBack,
     onSettings,
     saveNote
-  } = _ref36;
+  } = _ref37;
   const box = useViewportBox();
   const rootRef = useRef(null);
   useTouchLock(rootRef);
@@ -3834,7 +3921,8 @@ function TalkRoom(_ref36) {
   const [range, setRange] = useState(null);
   const [focusKey, setFocusKey] = useState(0);
   const title = talkRoomName(room, byId);
-  const speakers = alters.filter(a => room.memberIds.includes(a.id));
+  const joined = alters.filter(a => room.memberIds.includes(a.id)),
+    speakers = joined.filter(a => !a.archived);
   const speaker = speakers.find(a => a.id === room.lastSpeakerId) || speakers[0] || null;
   const liveById = React.useMemo(() => {
     const o = {};
@@ -4126,7 +4214,7 @@ function TalkRoom(_ref36) {
       fontSize: 11,
       color: "#00000066"
     }
-  }, speakers.length, "人の参加者・", msgs.length, "件の発言")), /*#__PURE__*/React.createElement("button", {
+  }, joined.length, "人の参加者・", msgs.length, "件の発言")), /*#__PURE__*/React.createElement("button", {
     onClick: () => setMenu(v => !v),
     "aria-label": "トークのメニュー",
     style: {
@@ -4316,10 +4404,10 @@ function TalkRoom(_ref36) {
 }
 
 // ---- トーク一覧のタブ ----
-function TalkNotReady(_ref37) {
+function TalkNotReady(_ref38) {
   let {
     status
-  } = _ref37;
+  } = _ref38;
   return /*#__PURE__*/React.createElement("div", {
     style: {
       padding: "50px 24px",
@@ -4330,14 +4418,14 @@ function TalkNotReady(_ref37) {
     }
   }, status === "loading" ? "読み込み中…" : "トークのデータを読み込めませんでした。アプリを完全に閉じて、開き直してください。保存済みのデータは変更していません。");
 }
-function TalkTab(_ref38) {
+function TalkTab(_ref39) {
   let {
     store,
     alters,
     byId,
     onOpen,
     onSheet
-  } = _ref38;
+  } = _ref39;
   const {
     talk,
     setTalk,
@@ -4388,7 +4476,7 @@ function TalkTab(_ref38) {
       lineHeight: 1.8
     }
   }, !alters.length ? "先に右上のメニューの「メンバー」から登録してください。" : "まだトークがありません。"), rooms.map(r => {
-    const list = talk.msgs[r.id] || [],
+    const list = visibleMsgs(talk.msgs[r.id] || [], byId),
       last = list[list.length - 1];
     return /*#__PURE__*/React.createElement("div", {
       key: r.id,
@@ -4471,22 +4559,25 @@ function TalkTab(_ref38) {
 }
 
 // ---- ルーム画面と設定。どのタブの上にも重ねて開ける（閉じると元の場所に戻る） ----
-function TalkLayer(_ref39) {
+function TalkLayer(_ref40) {
   let {
     store,
     alters,
+    groups,
     byId,
     open,
     setOpen,
     sheet,
     setSheet,
     saveNote
-  } = _ref39;
+  } = _ref40;
   const {
     talk,
     setTalk
   } = store;
   const room = open && talk.rooms.find(r => r.id === open.id);
+  const roomMsgs = room && talk.msgs[room.id];
+  const shownMsgs = React.useMemo(() => visibleMsgs(roomMsgs || [], byId), [roomMsgs, byId]);
   function saveRoom(r) {
     const isNew = sheet.isNew;
     setTalk(t => isNew ? {
@@ -4538,7 +4629,7 @@ function TalkLayer(_ref39) {
   return /*#__PURE__*/React.createElement(React.Fragment, null, room && /*#__PURE__*/React.createElement(TalkRoom, {
     key: "room-" + room.id,
     room: room,
-    msgs: talk.msgs[room.id] || [],
+    msgs: shownMsgs,
     alters: alters,
     byId: byId,
     jump: open.msgId ? open : null,
@@ -4549,6 +4640,7 @@ function TalkLayer(_ref39) {
     }),
     saveNote: saveNote
   }), sheet && /*#__PURE__*/React.createElement(TalkRoomSheet, {
+    groups: groups,
     key: "sheet-" + sheet.room.id,
     room: sheet.room,
     isNew: sheet.isNew,
@@ -4574,12 +4666,12 @@ function useNoAutoZoom(active) {
 }
 
 // ---- ごみ箱に出すトークの項目 ----
-function TalkTrash(_ref40) {
+function TalkTrash(_ref41) {
   let {
     store,
     alters,
     fmtExpire
-  } = _ref40;
+  } = _ref41;
   const {
     talk,
     setTalk
@@ -4733,7 +4825,7 @@ function TalkTrash(_ref40) {
 }
 
 // 設定画面の一覧。チェックで表示・非表示、▲▼で並べ替え
-function OrderList(_ref41) {
+function OrderList(_ref42) {
   let {
     items,
     value,
@@ -4743,7 +4835,7 @@ function OrderList(_ref41) {
     name,
     extra,
     resetLabel = "初期の並びに戻す"
-  } = _ref41;
+  } = _ref42;
   // extra: 項目の下に出す選択
   const move = (i, dir) => onChange(v => {
     const order = [...v.order],
@@ -4837,11 +4929,11 @@ function OrderList(_ref41) {
 
 // 円グラフ。区切りの上に短い名前、下に件数と割合の一覧を出す（色だけに頼らない）
 // rows: [{ key, label, short, color, count }] 一覧の順に、真上から時計回りに並ぶ
-function PieView(_ref42) {
+function PieView(_ref43) {
   let {
     rows,
     columns = 1
-  } = _ref42;
+  } = _ref43;
   const R = 80,
     total = rows.reduce((n, r) => n + r.count, 0);
   const at = (share, d) => {
@@ -4961,10 +5053,10 @@ function useRememberedOpen(name) {
 }
 
 // depsが変わったときだけ中身を描き直す
-const Frozen = React.memo(_ref43 => {
+const Frozen = React.memo(_ref44 => {
   let {
     render
-  } = _ref43;
+  } = _ref44;
   return render();
 }, (a, b) => a.deps.length === b.deps.length && a.deps.every((d, i) => d === b.deps[i]));
 function App() {
@@ -4981,6 +5073,15 @@ function App() {
   const [filterHidden, setFilterHidden] = useState([]);
   const [groupsOn, setGroupsOn] = useState(true); // オフの間は隠すだけで、グループは残す
   const [groupForm, setGroupForm] = useState(null); // 作成・編集中のグループ { id（新規はnull）, name, members }
+  const shownPosts = React.useMemo(() => visiblePosts(posts, alters), [posts, alters]); // 画面に出す投稿
+  const live = React.useMemo(() => alters.filter(a => !a.archived), [alters]); // アーカイブしていないメンバー。選ぶ場所ではこちらを使う
+  const [viewGroupId, setViewGroupId] = useState(() => {
+    try {
+      return localStorage.getItem(VIEW_GROUP_KEY);
+    } catch {
+      return null;
+    }
+  }); // メンバー画面で一覧を出しているグループ
   const [groupMenu, setGroupMenu] = useState(false);
   const [confirmGroup, setConfirmGroup] = useState(null); // 削除の確認
   const [groupId, setGroupId] = useState(() => {
@@ -4991,7 +5092,10 @@ function App() {
     }
   });
   const group = groupsOn && groups.find(g => g.id === groupId) || null; // 選んでいたグループがなくなったら「すべて」に戻る
-  const groupAlters = group ? alters.filter(a => group.members.includes(a.id)) : alters;
+  const viewGroup = groupsOn && groups.find(g => g.id === viewGroupId) || null;
+  // グループを選んでいればその中の人、選んでいなければどのグループにも入っていない人
+  const listAlters = viewGroup ? live.filter(a => viewGroup.members.includes(a.id)) : groupsOn ? live.filter(a => !groups.some(g => g.members.includes(a.id))) : live;
+  const groupAlters = group ? live.filter(a => group.members.includes(a.id)) : live;
   const [activeAlterId, setActiveAlterId] = useState(null);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState(false);
@@ -5109,7 +5213,7 @@ function App() {
     return talk.rooms.flatMap(r => {
       const roomName = talkRoomName(r, talkById),
         named = !!r.name;
-      return (talk.msgs[r.id] || []).map(m => {
+      return visibleMsgs(talk.msgs[r.id] || [], talkById).map(m => {
         const w = talkWho(talkById, m.alterId);
         return {
           id: m.id,
@@ -5134,7 +5238,7 @@ function App() {
   // 投稿と返信を1つの一覧にする（検索・カレンダー・統計・件数用）
   const allEntries = React.useMemo(() => {
     const out = [];
-    posts.forEach(p => {
+    shownPosts.forEach(p => {
       out.push({
         id: p.id,
         kind: "post",
@@ -5176,7 +5280,7 @@ function App() {
       });
     });
     return out.sort((a, b) => b.ts - a.ts);
-  }, [posts, alters]);
+  }, [shownPosts, alters]);
   // 投稿とトークを合わせた一覧（統計では両方を「記録」と数える。メンバー一覧の件数は投稿のみ）
   const searchEntries = React.useMemo(() => talkEntries.length ? [...allEntries, ...talkEntries].sort((a, b) => b.ts - a.ts) : allEntries, [allEntries, talkEntries]);
   useEffect(() => setResultLimit(100), [searchQuery, selectedTag, selectedMember, selectedGroup, selectedDate, imageOnly, switchOnly, pollOnly, talkOnly, tab]);
@@ -5230,11 +5334,11 @@ function App() {
   }, [loaded]);
   useEffect(() => {
     let cancelled = false;
-    loadInitialState().then(_ref44 => {
+    loadInitialState().then(_ref45 => {
       let {
         state: data,
         rev
-      } = _ref44;
+      } = _ref45;
       if (cancelled) return;
       mainSync.start(data, rev);
       setAlters(data.alters);
@@ -5314,8 +5418,14 @@ function App() {
     } catch {}
   }, [draft, draftTags, draftImages.list, quoting, pollEnabled, pollOptions, activeAlterId, loaded]);
   useEffect(() => {
-    // 投稿するメンバーが選択中のグループにいないときは、グループの先頭のメンバーにする
-    if (group && groupAlters.length && !groupAlters.some(a => a.id === activeAlterId)) setActiveAlterId(groupAlters[0].id);
+    try {
+      if (viewGroupId) localStorage.setItem(VIEW_GROUP_KEY, viewGroupId);else localStorage.removeItem(VIEW_GROUP_KEY);
+    } catch {}
+  }, [viewGroupId]);
+  useEffect(() => {
+    // 投稿するメンバーが選択中のグループにいない、またはアーカイブされたときは、先頭のメンバーにする
+    const pool = groupAlters.length ? groupAlters : live;
+    if (loaded && pool.length && !pool.some(a => a.id === activeAlterId)) setActiveAlterId(pool[0].id);
   }, [group, alters, activeAlterId]);
 
   // Purge trash items older than 1 day (checked when trash changes)
@@ -5368,8 +5478,8 @@ function App() {
       }
     }, "読み込み中…");
   }
-  const activeAlter = alters.find(a => a.id === activeAlterId) || null;
-  const replyAlter = alters.find(a => a.id === replyAlterId) || null;
+  const activeAlter = live.find(a => a.id === activeAlterId) || null;
+  const replyAlter = live.find(a => a.id === replyAlterId) || null;
   {
     const p = editingPostId && posts.find(x => x.id === editingPostId),
       a = editingId && alters.find(x => x.id === editingId);
@@ -5384,6 +5494,7 @@ function App() {
     };
   }
   const talkCount = Object.values(talk.msgs).reduce((n, l) => n + l.length, 0);
+  const shownTalkCount = Object.values(talk.msgs).reduce((n, l) => n + visibleMsgs(l, talkById).length, 0);
 
   // Backup reminder: show when there is data and it's been a while (or never) since a file export.
   const backupDue = !backupReminderDismissed && (posts.length > 0 || talkCount > 0) && (lastBackupAt == null || Date.now() - lastBackupAt > BACKUP_REMIND_DAYS * 24 * 60 * 60 * 1000);
@@ -5395,7 +5506,7 @@ function App() {
   });
   const bookmarkedEntries = tab !== "bookmarks" ? [] : searchEntries.filter(e => e.bookmarked);
   const calendarEntries = tab === "search" ? searchEntries : []; // 使わない画面では数えない
-  const allTags = tab !== "search" ? [] : Array.from(new Set(posts.flatMap(p => p.tags || []))).sort();
+  const allTags = tab !== "search" ? [] : Array.from(new Set(shownPosts.flatMap(p => p.tags || []))).sort();
   const postsByDate = {};
   calendarEntries.forEach(e => {
     const k = dateKey(e.ts);
@@ -5449,7 +5560,7 @@ function App() {
   const memberCounts = alters.map(a => ({
     alter: a,
     count: statsEntries.filter(e => e.alterId === a.id).length
-  })).sort((a, b) => b.count - a.count);
+  })).filter(m => !m.alter.archived || m.count > 0).sort((a, b) => b.count - a.count);
   const memberTotal = statsEntries.length;
   const memberGone = memberTotal - memberCounts.reduce((n, m) => n + m.count, 0); // 今はいないメンバーの分
   const maxMemberCount = Math.max(1, ...memberCounts.map(m => m.count));
@@ -5586,14 +5697,16 @@ function App() {
     setCropCb(null);
   }
   function moveAlter(alterId, dir) {
+    // 今出している一覧の中で、ひとつ隣の人の位置へ移す
+    const to = listAlters[listAlters.findIndex(a => a.id === alterId) + dir];
+    if (!to) return;
     setAlters(prev => {
-      const idx = prev.findIndex(a => a.id === alterId);
-      if (idx < 0) return prev;
-      const next = idx + dir;
-      if (next < 0 || next >= prev.length) return prev;
+      const from = prev.findIndex(a => a.id === alterId),
+        at = prev.findIndex(a => a.id === to.id);
+      if (from < 0 || at < 0) return prev;
       const arr = [...prev];
-      const [item] = arr.splice(idx, 1);
-      arr.splice(next, 0, item);
+      const [item] = arr.splice(from, 1);
+      arr.splice(at, 0, item);
       return arr;
     });
   }
@@ -5934,6 +6047,14 @@ function App() {
       if (id) localStorage.setItem(GROUP_KEY, id);else localStorage.removeItem(GROUP_KEY);
     } catch {}
   }
+  function showGroup(id) {
+    // 同じグループをもう一度タップすると、グループに入っていない人の一覧に戻る
+    ifDiscard(unsaved.current.group || unsaved.current.member, () => {
+      cancelEdit();
+      setGroupForm(null);
+      setViewGroupId(v => v === id ? null : id);
+    });
+  }
   function openGroupForm(g) {
     // 同じグループをもう一度タップすると閉じる
     ifDiscard(unsaved.current.group, () => {
@@ -5955,17 +6076,23 @@ function App() {
       } = groupForm,
       name = groupForm.name.trim();
     if (!name) return;
+    const made = id || uid();
     setGroups(prev => id ? prev.map(g => g.id === id ? {
       ...g,
       name,
       members
     } : g) : [...prev, {
-      id: uid(),
+      id: made,
       name,
       members
     }]);
     setGroupForm(null);
+    if (!id) {
+      cancelEdit();
+      setViewGroupId(made);
+    } // 作ったグループの一覧を出す
   }
+
   function moveGroup(id, dir) {
     setGroups(prev => {
       const i = prev.findIndex(g => g.id === id),
@@ -5986,10 +6113,37 @@ function App() {
     }, ...t]);
     setGroupForm(null);
     setConfirmGroup(null);
+    setViewGroupId(null);
   }
   function restoreGroup(entry) {
     setGroups(prev => prev.some(g => g.id === entry.group.id) ? prev : [...prev, entry.group]);
     setTrash(prev => prev.filter(t => t !== entry));
+  }
+  function askArchive(a) {
+    const go = hide => () => {
+      setAlters(prev => prev.map(x => x.id === a.id ? {
+        ...x,
+        archived: true,
+        hidePosts: hide
+      } : x));
+      cancelEdit();
+      setSelectedMember(id => id === a.id ? null : id); // 検索で選んでいたら外す
+      if (replyAlterId === a.id) setReplyAlterId((live.find(x => x.id !== a.id) || {
+        id: null
+      }).id);
+    };
+    askMany(`「${a.name}」をアーカイブしますか？\n\nこのメンバーは「設定」のいちばん下に移動します。\n\n投稿、返信、トークの発言を画面に残すか選んでください。残さない場合も消えず、メンバーを戻すとまた表示されます。${unsaved.current.member ? "\n\n編集中の内容は保存されません。" : ""}`, [["残してアーカイブ", go(false)], ["残さずアーカイブ", go(true)]]);
+  }
+  function unarchive(id) {
+    setAlters(prev => prev.map(x => {
+      if (x.id !== id) return x;
+      const {
+        archived,
+        hidePosts,
+        ...rest
+      } = x;
+      return rest;
+    }));
   }
   function restoreMemberFromTrash(memberId) {
     const item = trash.find(t => t.type === "member" && t.member.id === memberId);
@@ -6007,6 +6161,10 @@ function App() {
       emoji: addForm.emoji.trim()
     };
     setAlters(prev => [...prev, newAlter]);
+    if (viewGroup) setGroups(prev => prev.map(g => g.id === viewGroup.id ? {
+      ...g,
+      members: [...g.members, newAlter.id]
+    } : g)); // 見ているグループに入れる
     if (!activeAlterId) setActiveAlterId(newAlter.id);
     setAddForm({
       name: "",
@@ -6168,6 +6326,7 @@ function App() {
     setFilterHidden([]);
     setGroupForm(null);
     pickGroup(null);
+    setViewGroupId(null);
     setPosts([]);
     setStatsOrder(DEFAULT_STATS_ORDER);
     setStatsHidden([]);
@@ -6441,6 +6600,7 @@ function App() {
   }), /*#__PURE__*/React.createElement(TalkLayer, {
     store: talkStore,
     alters: alters,
+    groups: groupsOn ? groups : [],
     byId: talkById,
     open: talkOpen,
     setOpen: setTalkOpen,
@@ -6522,7 +6682,7 @@ function App() {
       flexDirection: "column",
       gap: 6
     }
-  }, alters.map(a => {
+  }, live.map(a => {
     const tp = posts.find(p => p.id === votePicker.postId);
     const voted = tp && tp.poll && (tp.poll.votes || {})[a.id] === votePicker.optionId;
     return /*#__PURE__*/React.createElement("button", {
@@ -6606,7 +6766,7 @@ function App() {
       fontSize: 11,
       color: "#00000066"
     }
-  }, tab === "talk" ? `${talk.rooms.length}件のトーク・${talkCount}件の発言` : `${alters.length}人のメンバー・${tab === "stats" ? `${searchEntries.length}件の記録` : `${allEntries.length}件の投稿`}`)), /*#__PURE__*/React.createElement("div", {
+  }, tab === "talk" ? `${talk.rooms.length}件のトーク・${shownTalkCount}件の発言` : `${live.length}人のメンバー・${tab === "stats" ? `${searchEntries.length}件の記録` : `${allEntries.length}件の投稿`}`)), /*#__PURE__*/React.createElement("div", {
     style: {
       position: "relative"
     }
@@ -6649,8 +6809,8 @@ function App() {
       overflow: "hidden",
       minWidth: 160
     }
-  }, menu.order.filter(k => !menu.hidden.includes(k)).map(k => MENU_ITEMS.find(x => x[0] === k)).map(_ref45 => {
-    let [k, l] = _ref45;
+  }, menu.order.filter(k => !menu.hidden.includes(k)).map(k => MENU_ITEMS.find(x => x[0] === k)).map(_ref46 => {
+    let [k, l] = _ref46;
     return /*#__PURE__*/React.createElement("button", {
       key: k,
       onClick: () => {
@@ -6722,11 +6882,11 @@ function App() {
   }, [{
     id: null,
     name: "すべて",
-    n: alters.length
+    n: live.length
   }, ...groups.map(g => ({
     id: g.id,
     name: g.name,
-    n: alters.filter(a => g.members.includes(a.id)).length
+    n: live.filter(a => g.members.includes(a.id)).length
   }))].map(g => {
     const on = g.id === (group ? group.id : null);
     return /*#__PURE__*/React.createElement("button", {
@@ -6914,7 +7074,7 @@ function App() {
       color: "#2d2a3a",
       marginBottom: 14
     }
-  }, "新しいメンバーを追加"), renderFormFields(addForm, setAddForm), /*#__PURE__*/React.createElement("div", {
+  }, "新しいメンバーを追加", viewGroup && `（${viewGroup.name}）`), renderFormFields(addForm, setAddForm), /*#__PURE__*/React.createElement("div", {
     style: {
       display: "flex",
       justifyContent: "flex-end",
@@ -7206,14 +7366,14 @@ function App() {
       flex: 1,
       padding: "8px 0"
     }
-  }, tab === "timeline" && /*#__PURE__*/React.createElement("div", null, posts.length === 0 && /*#__PURE__*/React.createElement("div", {
+  }, tab === "timeline" && /*#__PURE__*/React.createElement("div", null, shownPosts.length === 0 && /*#__PURE__*/React.createElement("div", {
     style: {
       textAlign: "center",
       color: "#00000033",
       padding: "60px 20px",
       fontSize: 14
     }
-  }, "まだ投稿がありません。"), [...posts].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.ts - a.ts).map(p => /*#__PURE__*/React.createElement(Frozen, {
+  }, "まだ投稿がありません。"), [...shownPosts].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.ts - a.ts).map(p => /*#__PURE__*/React.createElement(Frozen, {
     key: p.id,
     deps: [p, alters, activeAlterId, postMenuOpenId === p.id, editingSwitchId === p.id ? switchTsDraft : null, editingPostId === p.id ? editPostDraft : null, editingPostId === p.id ? editPostTags : null, editingPostId === p.id ? editImages.list : null, editingPostId === p.id && editImages.busy, replyingTo === p.id ? replyDraft : null, replyingTo === p.id ? replyAlterId : null, (p.replies || []).some(r => replyMenuOpenKey === `${p.id}-${r.id}`) ? replyMenuOpenKey : null, (p.replies || []).some(r => editingReplyKey === `${p.id}-${r.id}`) ? editingReplyKey + editReplyDraft : null, editingPostId === p.id, editingSwitchId === p.id, replyingTo === p.id],
     render: () => {
@@ -8013,7 +8173,7 @@ function App() {
           marginBottom: 8,
           padding: "3px 2px"
         }
-      }, alters.map(a => /*#__PURE__*/React.createElement("button", {
+      }, live.map(a => /*#__PURE__*/React.createElement("button", {
         key: a.id,
         onClick: () => setReplyAlterId(a.id),
         style: {
@@ -8085,7 +8245,7 @@ function App() {
     }
   }))), tab === "talk" && /*#__PURE__*/React.createElement(TalkTab, {
     store: talkStore,
-    alters: alters,
+    alters: live,
     byId: talkById,
     onOpen: openTalk,
     onSheet: setTalkSheet
@@ -8111,7 +8271,7 @@ function App() {
       marginTop: 4,
       marginBottom: 14
     }
-  }), !filterHidden.includes("member") && alters.length > 0 && /*#__PURE__*/React.createElement("div", {
+  }), !filterHidden.includes("member") && live.length > 0 && /*#__PURE__*/React.createElement("div", {
     style: {
       marginBottom: 16
     }
@@ -8146,7 +8306,7 @@ function App() {
       maxHeight: memberFilterExpanded ? "none" : 0,
       overflow: "hidden"
     }
-  }, alters.map(a => {
+  }, live.map(a => {
     const isSel = selectedMember === a.id;
     return /*#__PURE__*/React.createElement("button", {
       key: a.id,
@@ -8371,11 +8531,11 @@ function App() {
       marginBottom: 8
     }
   }, /*#__PURE__*/React.createElement("button", {
-    onClick: () => setCalendarMonth(_ref46 => {
+    onClick: () => setCalendarMonth(_ref47 => {
       let {
         y,
         m
-      } = _ref46;
+      } = _ref47;
       return m === 0 ? {
         y: y - 1,
         m: 11
@@ -8473,11 +8633,11 @@ function App() {
       color: "#00000080"
     }
   }, "月")), /*#__PURE__*/React.createElement("button", {
-    onClick: () => setCalendarMonth(_ref47 => {
+    onClick: () => setCalendarMonth(_ref48 => {
       let {
         y,
         m
-      } = _ref47;
+      } = _ref48;
       return m === 11 ? {
         y: y + 1,
         m: 0
@@ -9618,8 +9778,8 @@ function App() {
           fontSize: 11,
           color: "#00000066"
         }
-      }, [["多い", "many"], ["中間", "mid"], ["少ない", "few"]].map(_ref48 => {
-        let [l, k] = _ref48;
+      }, [["多い", "many"], ["中間", "mid"], ["少ない", "few"]].map(_ref49 => {
+        let [l, k] = _ref49;
         return /*#__PURE__*/React.createElement("span", {
           key: k,
           style: {
@@ -9650,11 +9810,11 @@ function App() {
           textAlign: "center"
         }
       }, "メンバー別の記録の割合（全", memberTotal, "件）"), statsPie.includes("members") ? /*#__PURE__*/React.createElement(PieView, {
-        rows: [...memberCounts.map(_ref49 => {
+        rows: [...memberCounts.map(_ref50 => {
           let {
             alter: a,
             count
-          } = _ref49;
+          } = _ref50;
           return {
             key: a.id,
             label: a.name,
@@ -9673,11 +9833,11 @@ function App() {
           flexDirection: "column",
           gap: 10
         }
-      }, memberCounts.map((_ref50, mi) => {
+      }, memberCounts.map((_ref51, mi) => {
         let {
           alter: a,
           count
-        } = _ref50;
+        } = _ref51;
         return /*#__PURE__*/React.createElement("div", {
           key: a.id,
           style: {
@@ -9971,11 +10131,35 @@ function App() {
     style: {
       padding: "8px 16px"
     }
-  }, groupsOn && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: () => {
+      setShowAdd(true);
+      if (!showAdd) setAddForm({
+        name: "",
+        emoji: "",
+        color: PALETTE[alters.length % PALETTE.length],
+        bio: ""
+      });
+      window.scrollTo(0, 0);
+    },
+    style: {
+      width: "100%",
+      padding: "11px",
+      borderRadius: 12,
+      border: "1px dashed #00000022",
+      background: "transparent",
+      color: "#00000088",
+      fontSize: 13,
+      cursor: "pointer",
+      fontFamily: "inherit",
+      marginBottom: 8,
+      marginTop: 4
+    }
+  }, "＋ メンバーを追加"), groupsOn && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 12,
       color: "#00000066",
-      margin: "4px 0 8px"
+      margin: "8px 0 8px"
     }
   }, "グループ"), /*#__PURE__*/React.createElement("div", {
     className: "strip",
@@ -9990,12 +10174,12 @@ function App() {
       overscrollBehavior: "contain"
     }
   }, groups.map(g => {
-    const on = !!groupForm && groupForm.id === g.id;
+    const on = viewGroup === g;
     return /*#__PURE__*/React.createElement("button", {
       key: g.id,
-      onClick: () => openGroupForm(g),
-      "aria-expanded": on,
-      "aria-label": `グループ「${g.name}」を編集`,
+      onClick: () => showGroup(g.id),
+      "aria-pressed": on,
+      "aria-label": `グループ「${g.name}」`,
       style: groupTile(on)
     }, /*#__PURE__*/React.createElement(GroupName, {
       text: g.name
@@ -10045,7 +10229,7 @@ function App() {
       style: tkField
     }), /*#__PURE__*/React.createElement("div", {
       style: tkLabel
-    }, "メンバー（タップで選択）"), alters.length === 0 && /*#__PURE__*/React.createElement("div", {
+    }, "メンバー（タップで選択）"), live.length === 0 && /*#__PURE__*/React.createElement("div", {
       style: {
         fontSize: 12,
         color: "#00000055"
@@ -10057,7 +10241,7 @@ function App() {
         flexWrap: "wrap",
         gap: 8
       }
-    }, alters.map(a => {
+    }, live.map(a => {
       const on = groupForm.members.includes(a.id);
       return /*#__PURE__*/React.createElement("button", {
         key: a.id,
@@ -10129,38 +10313,50 @@ function App() {
       onClick: () => setGroupForm(null),
       style: tkBtn
     }, "キャンセル")));
-  })()), /*#__PURE__*/React.createElement("button", {
-    onClick: () => {
-      setShowAdd(true);
-      if (!showAdd) setAddForm({
-        name: "",
-        emoji: "",
-        color: PALETTE[alters.length % PALETTE.length],
-        bio: ""
-      });
-      window.scrollTo(0, 0);
-    },
-    style: {
-      width: "100%",
-      padding: "11px",
-      borderRadius: 12,
-      border: "1px dashed #00000022",
-      background: "transparent",
-      color: "#00000088",
-      fontSize: 13,
-      cursor: "pointer",
-      fontFamily: "inherit",
-      marginBottom: 8,
-      marginTop: 4
-    }
-  }, "＋ メンバーを追加"), alters.length === 0 && /*#__PURE__*/React.createElement("div", {
+  })()), live.length === 0 && /*#__PURE__*/React.createElement("div", {
     style: {
       textAlign: "center",
       color: "#00000033",
       padding: "40px 20px",
       fontSize: 14
     }
-  }, "メンバーがいません。上のボタンから登録してください。"), alters.map((a, idx) => /*#__PURE__*/React.createElement("div", {
+  }, "メンバーがいません。上のボタンから登録してください。"), groupsOn && groups.length > 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 8,
+      minHeight: 40,
+      marginTop: 4
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      flex: 1,
+      minWidth: 0,
+      fontSize: 12,
+      color: "#00000066",
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap"
+    }
+  }, viewGroup ? `${viewGroup.name}（${listAlters.length}人）` : `グループに入っていないメンバー（${listAlters.length}人）`), viewGroup && /*#__PURE__*/React.createElement("button", {
+    onClick: () => {
+      if (!groupForm) window.scrollTo(0, 0);
+      openGroupForm(viewGroup);
+    },
+    "aria-expanded": !!groupForm && groupForm.id === viewGroup.id,
+    style: {
+      ...tkBtn,
+      flexShrink: 0
+    }
+  }, "グループを編集")), groupsOn && groups.length > 0 && live.length > 0 && listAlters.length === 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      textAlign: "center",
+      color: "#00000055",
+      padding: "28px 12px",
+      fontSize: 13,
+      lineHeight: 1.8
+    }
+  }, viewGroup ? "このグループにはメンバーがいません。" : /*#__PURE__*/React.createElement(React.Fragment, null, "全員がグループに入っています。", /*#__PURE__*/React.createElement("br", null), "上のグループをタップすると一覧が出ます。")), listAlters.map((a, idx) => /*#__PURE__*/React.createElement("div", {
     key: a.id,
     style: {
       borderBottom: "1px solid #00000006"
@@ -10212,7 +10408,7 @@ function App() {
       padding: "12px 0 20px",
       borderTop: "1px solid #00000006"
     }
-  }, renderFormFields(editForm, setEditForm), alters.length > 1 && /*#__PURE__*/React.createElement("div", {
+  }, renderFormFields(editForm, setEditForm), listAlters.length > 1 && /*#__PURE__*/React.createElement("div", {
     style: {
       marginBottom: 14
     }
@@ -10236,10 +10432,10 @@ function App() {
     }
   }, "▲ 上へ"), /*#__PURE__*/React.createElement("button", {
     onClick: () => moveAlter(a.id, 1),
-    disabled: idx === alters.length - 1,
+    disabled: idx === listAlters.length - 1,
     style: {
       ...tkBtn,
-      color: idx === alters.length - 1 ? "#00000022" : "#00000077"
+      color: idx === listAlters.length - 1 ? "#00000022" : "#00000077"
     }
   }, "▼ 下へ"))), /*#__PURE__*/React.createElement("div", {
     style: {
@@ -10249,6 +10445,9 @@ function App() {
       marginBottom: 12
     }
   }, /*#__PURE__*/React.createElement("button", {
+    onClick: () => askArchive(a),
+    style: tkBtn
+  }, "アーカイブ"), /*#__PURE__*/React.createElement("button", {
     onClick: () => setConfirmDeleteAlterId(prev => prev === a.id ? null : a.id),
     style: tkBtn
   }, "削除"), /*#__PURE__*/React.createElement("button", {
@@ -10378,11 +10577,11 @@ function App() {
   }, "検索画面に出す絞り込みを選べます。", !groupsOn && "「グループで絞り込み」は、グループ機能がオフの間は出ません。"), /*#__PURE__*/React.createElement("div", {
     role: "group",
     "aria-label": "検索の絞り込み"
-  }, FILTER_ITEMS.filter(_ref51 => {
-    let [k] = _ref51;
+  }, FILTER_ITEMS.filter(_ref52 => {
+    let [k] = _ref52;
     return groupsOn || k !== "group";
-  }).map(_ref52 => {
-    let [k, label] = _ref52;
+  }).map(_ref53 => {
+    let [k, label] = _ref53;
     const on = !filterHidden.includes(k);
     return /*#__PURE__*/React.createElement("button", {
       key: k,
@@ -10477,7 +10676,71 @@ function App() {
         }
       }), !pie && chip("色つき", !gray, put(setStatsGray, false), "色つきに"), !pie && chip("グレー", gray, put(setStatsGray, true), "グレーに"));
     }
-  })), tab === "data" && /*#__PURE__*/React.createElement("div", {
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 28,
+      paddingTop: 18,
+      borderTop: "1px solid #00000010",
+      marginBottom: 6,
+      fontSize: 13,
+      fontWeight: 700,
+      color: "#2d2a3a"
+    }
+  }, "アーカイブしたメンバー"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "#00000066",
+      marginBottom: 10,
+      lineHeight: 1.7
+    }
+  }, "メンバー画面の「編集」からアーカイブできます。「戻す」と、元のグループに入った状態でメンバー画面に戻ります。"), /*#__PURE__*/React.createElement("div", {
+    role: "group",
+    "aria-label": "アーカイブしたメンバー"
+  }, live.length === alters.length && /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "#00000044",
+      padding: "8px 0"
+    }
+  }, "アーカイブしたメンバーはいません。"), alters.filter(a => a.archived).map(a => /*#__PURE__*/React.createElement("div", {
+    key: a.id,
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 12,
+      padding: "10px 0",
+      borderBottom: "1px solid #00000006"
+    }
+  }, /*#__PURE__*/React.createElement(Avatar, {
+    alter: a,
+    size: 36
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      flex: 1,
+      minWidth: 0
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 14,
+      color: "#2d2a3a",
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap"
+    }
+  }, a.name), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11,
+      color: "#00000044",
+      marginTop: 2
+    }
+  }, posts.reduce((n, p) => n + (p.alterId === a.id ? 1 : 0) + (p.replies || []).filter(r => r.alterId === a.id).length, 0), "件の投稿", a.hidePosts ? "（非表示）" : "")), /*#__PURE__*/React.createElement("button", {
+    onClick: () => unarchive(a.id),
+    "aria-label": `${a.name}を戻す`,
+    style: {
+      ...tkBtn,
+      flexShrink: 0
+    }
+  }, "戻す"))))), tab === "data" && /*#__PURE__*/React.createElement("div", {
     style: {
       padding: "16px"
     }
