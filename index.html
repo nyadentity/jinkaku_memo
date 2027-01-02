@@ -53,7 +53,7 @@ const STORAGE_KEY = "jinkaku-sns-v1"; // legacy localStorage key (for migration)
 const GROUP_KEY = "jinkaku-selected-group"; // タイムラインで選択中のグループ（端末ごと）
 const VIEW_GROUP_KEY = "jinkaku-member-view-group"; // メンバー画面で一覧を出しているグループ（端末ごと）
 const DRAFT_KEY = "jinkaku-sns-draft"; // localStorage key for in-progress compose + active member
-const APP_VERSION = "4.27"; // user-facing version, shown under 概要; bump on each update
+const APP_VERSION = "4.28"; // user-facing version, shown under 概要; bump on each update
 const LAST_BACKUP_KEY = "jinkaku-sns-last-backup"; // localStorage: timestamp of last file export
 const BACKUP_REMIND_DAYS = 7; // remind to export a backup after this many days
 const PALETTE = ["#a89ce0", "#8fbce8", "#7fd1bf", "#f3a8b8", "#f5cf8f", "#f3b0d4", "#8fd6de", "#b3d98f", "#f5c19a", "#cfa8e0"];
@@ -2935,7 +2935,7 @@ function TalkRoomSheet(_ref28) {
       overflow: "hidden",
       textOverflow: "ellipsis"
     }
-  }, g.name)))), group && (listed.length === 0 ? /*#__PURE__*/React.createElement("div", {
+  }, g.name)))), (group || listed.length > 1) && (listed.length === 0 ? /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 12,
       color: "#00000066",
@@ -2949,7 +2949,7 @@ function TalkRoomSheet(_ref28) {
   }, /*#__PURE__*/React.createElement("button", {
     onClick: toggleAll,
     style: tkBtn
-  }, allIn ? "この全員を外す" : "この全員を入れる"))), listed.map(a => {
+  }, (group ? "この" : "") + (allIn ? "全員を外す" : "全員を入れる")))), listed.map(a => {
     const on = f.memberIds.includes(a.id),
       r = f.rightIds.includes(a.id);
     return /*#__PURE__*/React.createElement("div", {
