@@ -53,7 +53,7 @@ const STORAGE_KEY = "jinkaku-sns-v1"; // legacy localStorage key (for migration)
 const GROUP_KEY = "jinkaku-selected-group"; // タイムラインで選択中のグループ（端末ごと）
 const VIEW_GROUP_KEY = "jinkaku-member-view-group"; // メンバー画面で一覧を出しているグループ（端末ごと）
 const DRAFT_KEY = "jinkaku-sns-draft"; // localStorage key for in-progress compose + active member
-const APP_VERSION = "4.28"; // user-facing version, shown under 概要; bump on each update
+const APP_VERSION = "4.38"; // user-facing version, shown under 概要; bump on each update
 const LAST_BACKUP_KEY = "jinkaku-sns-last-backup"; // localStorage: timestamp of last file export
 const BACKUP_REMIND_DAYS = 7; // remind to export a backup after this many days
 const PALETTE = ["#a89ce0", "#8fbce8", "#7fd1bf", "#f3a8b8", "#f5cf8f", "#f3b0d4", "#8fd6de", "#b3d98f", "#f5c19a", "#cfa8e0"];
@@ -2440,6 +2440,11 @@ const askMany = (text, choices) => {
     choices
   });
 }; // choices: [[ボタンの文字, 押したときの処理]]
+const Maru = () => /*#__PURE__*/React.createElement("span", {
+  style: {
+    marginRight: "-0.55em"
+  }
+}, "。"); // 中央ぞろえの行末用。「。」の右半分の空白を幅に数えない
 const isHiddenWho = a => !!(a.archived && a.hidePosts);
 // 投稿を残さずアーカイブした人の投稿と返信を、画面に出す一覧から除く（保存データはそのまま）
 function visiblePosts(posts, alters) {
@@ -7361,7 +7366,13 @@ function App() {
       fontSize: 13,
       lineHeight: 1.8
     }
-  }, "まだメンバーがいません。", /*#__PURE__*/React.createElement("br", null), "右上のメニュー → メンバー から登録してください。")), /*#__PURE__*/React.createElement("div", {
+  }, "まだメンバーがいません", /*#__PURE__*/React.createElement(Maru, null), /*#__PURE__*/React.createElement("br", null), "右上のメニュー → メンバー から登録してください", /*#__PURE__*/React.createElement(Maru, null), alters.length === 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 20,
+      fontSize: 12,
+      lineHeight: 1.9
+    }
+  }, "スマホのホーム画面に追加し、Webアプリとして", /*#__PURE__*/React.createElement("br", null), "お使いください", /*#__PURE__*/React.createElement(Maru, null), /*#__PURE__*/React.createElement("br", null), "iPhoneのみ動作を確認済みです", /*#__PURE__*/React.createElement(Maru, null)))), /*#__PURE__*/React.createElement("div", {
     style: {
       flex: 1,
       padding: "8px 0"
@@ -7369,11 +7380,11 @@ function App() {
   }, tab === "timeline" && /*#__PURE__*/React.createElement("div", null, shownPosts.length === 0 && /*#__PURE__*/React.createElement("div", {
     style: {
       textAlign: "center",
-      color: "#00000033",
+      color: "#00000066",
       padding: "60px 20px",
       fontSize: 14
     }
-  }, "まだ投稿がありません。"), [...shownPosts].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.ts - a.ts).map(p => /*#__PURE__*/React.createElement(Frozen, {
+  }, "まだ投稿がありません", /*#__PURE__*/React.createElement(Maru, null)), [...shownPosts].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.ts - a.ts).map(p => /*#__PURE__*/React.createElement(Frozen, {
     key: p.id,
     deps: [p, alters, activeAlterId, postMenuOpenId === p.id, editingSwitchId === p.id ? switchTsDraft : null, editingPostId === p.id ? editPostDraft : null, editingPostId === p.id ? editPostTags : null, editingPostId === p.id ? editImages.list : null, editingPostId === p.id && editImages.busy, replyingTo === p.id ? replyDraft : null, replyingTo === p.id ? replyAlterId : null, (p.replies || []).some(r => replyMenuOpenKey === `${p.id}-${r.id}`) ? replyMenuOpenKey : null, (p.replies || []).some(r => editingReplyKey === `${p.id}-${r.id}`) ? editingReplyKey + editReplyDraft : null, editingPostId === p.id, editingSwitchId === p.id, replyingTo === p.id],
     render: () => {
