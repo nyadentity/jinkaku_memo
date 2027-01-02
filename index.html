@@ -29,6 +29,7 @@
   }
   #root { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; }
   textarea, input { font-family: inherit; }
+  button, .taps { touch-action: manipulation; } /* 続けて押したときに、ダブルタップの拡大と取り違えないようにする */
   textarea::placeholder, input::placeholder { color: #00000059; }
   .strip::-webkit-scrollbar { display: none; }
 </style>
@@ -49,11 +50,13 @@ const {
   useRef
 } = React;
 const STORAGE_KEY = "jinkaku-sns-v1"; // legacy localStorage key (for migration)
+const GROUP_KEY = "jinkaku-selected-group"; // タイムラインで選択中のグループ（端末ごと）
 const DRAFT_KEY = "jinkaku-sns-draft"; // localStorage key for in-progress compose + active member
-const APP_VERSION = "4.12"; // user-facing version, shown under 概要; bump on each update
+const APP_VERSION = "4.22"; // user-facing version, shown under 概要; bump on each update
 const LAST_BACKUP_KEY = "jinkaku-sns-last-backup"; // localStorage: timestamp of last file export
 const BACKUP_REMIND_DAYS = 7; // remind to export a backup after this many days
 const PALETTE = ["#a89ce0", "#8fbce8", "#7fd1bf", "#f3a8b8", "#f5cf8f", "#f3b0d4", "#8fd6de", "#b3d98f", "#f5c19a", "#cfa8e0"];
+const FILTER_ITEMS = [["member", "メンバーで絞り込み"], ["group", "グループで絞り込み"], ["tag", "タグで絞り込み"], ["other", "その他の絞り込み"]];
 const DEFAULT_STATS_ORDER = ["yearly", "monthly", "members", "timeofday", "weekday"];
 const PIE_KEYS = ["yearly", "members", "timeofday", "weekday"]; // 円グラフにできる項目。日別は最大31区切りになり読み取れないため棒だけ
 const PIE_COLORS = ["#cddd87", "#f3b0d4", "#b3d98f", "#cfa8e0", "#f5cf8f", "#8fd6de", "#a89ce0", "#7fd1bf", "#a3b4d9", "#f5c19a", "#8fbce8", "#f3a8b8"]; // 隣どうしが見分けやすい並び（色覚の違いも考慮）
@@ -339,12 +342,24 @@ function cleanPost(p) {
   if ("repostOf" in p && !isObj(p.repostOf)) out.repostOf = null;
   return out;
 }
+function cleanGroup(g) {
+  return {
+    ...g,
+    id: asId(g.id),
+    name: asText(g.name),
+    members: Array.isArray(g.members) ? g.members.map(asId).filter((x, i, l) => l.indexOf(x) === i) : []
+  };
+}
 function cleanTrash(list) {
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
   return objs(list).map(t => {
     if (t.type === "member") return isObj(t.member) ? {
       ...t,
       member: cleanAlter(t.member)
+    } : null;
+    if (t.type === "group") return isObj(t.group) ? {
+      ...t,
+      group: cleanGroup(t.group)
     } : null;
     if (t.type === "reply") return isObj(t.reply) ? {
       ...t,
@@ -366,6 +381,12 @@ function normalizeState(data) {
   });
   return {
     alters: objs(d.alters).map(cleanAlter),
+    filterHidden: Array.isArray(d.filterHidden) ? FILTER_ITEMS.map(x => x[0]).filter(k => d.filterHidden.includes(k)) : [],
+    // 検索で隠す絞り込み
+    groupsOn: d.groupsOn !== false,
+    // グループ機能を使うか
+    groups: objs(d.groups).map(cleanGroup),
+    // 削除したメンバーのidも残し、復元したときに元のグループへ戻す
     posts: objs(d.posts).map(cleanPost),
     statsOrder,
     statsHidden: Array.isArray(d.statsHidden) ? DEFAULT_STATS_ORDER.filter(k => d.statsHidden.includes(k)) : [],
@@ -399,8 +420,8 @@ function mergeById(base, mine, theirs) {
   const added = mine.filter(x => !seen.has(key(x)) && b.get(key(x)) !== x);
   return front ? [...added, ...out] : [...out, ...added];
 }
-const trashKey = t => t.type === "member" ? "m:" + t.member.id : t.type === "reply" ? "r:" + t.reply.id : "p:" + t.post.id;
-const MAIN_FIELDS = ["alters", "posts", "statsOrder", "statsHidden", "statsPie", "statsGray", "trash", "menu"];
+const trashKey = t => t.type === "member" ? "m:" + t.member.id : t.type === "group" ? "g:" + t.group.id : t.type === "reply" ? "r:" + t.reply.id : "p:" + t.post.id;
+const MAIN_FIELDS = ["alters", "groups", "groupsOn", "filterHidden", "posts", "statsOrder", "statsHidden", "statsPie", "statsGray", "trash", "menu"];
 const MAIN_OPS = {
   revKey: MAIN_REV_KEY,
   blank: () => normalizeState(null),
@@ -413,6 +434,9 @@ const MAIN_OPS = {
   },
   merge: (base, mine, theirs) => ({
     alters: mergeById(base.alters, mine.alters, theirs.alters),
+    groups: mergeById(base.groups, mine.groups, theirs.groups),
+    filterHidden: mine.filterHidden !== base.filterHidden ? mine.filterHidden : theirs.filterHidden,
+    groupsOn: mine.groupsOn !== base.groupsOn ? mine.groupsOn : theirs.groupsOn,
     posts: mergeById(base.posts, mine.posts, theirs.posts, {
       front: true,
       both: (b, m, t) => ({
@@ -1834,6 +1858,50 @@ const tkIcon = {
   justifyContent: "center",
   padding: 0
 };
+// グループの枠。メンバーの選択の枠（名前が短いとき）と同じ大きさで、名前だけを出す
+const GROUP_W = 52,
+  GROUP_H = 64;
+const groupTile = on => ({
+  flexShrink: 0,
+  width: GROUP_W,
+  minHeight: GROUP_H,
+  boxSizing: "border-box",
+  borderRadius: 10,
+  border: `1px solid ${on ? "#00000030" : "#00000014"}`,
+  background: on ? "#00000008" : "#fbfaf8",
+  color: "#2d2a3a",
+  padding: "4px 3px",
+  cursor: "pointer",
+  fontFamily: "inherit",
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center"
+});
+function GroupName(_ref16) {
+  let {
+    text
+  } = _ref16;
+  const ref = useRef(null);
+  const [long, setLong] = useState(false);
+  React.useLayoutEffect(() => {
+    const el = ref.current;
+    setLong(el.scrollWidth > el.clientWidth + 1);
+  }, [text]);
+  const fade = long ? "linear-gradient(to right, #000 50%, transparent)" : "none";
+  return /*#__PURE__*/React.createElement("span", {
+    ref: ref,
+    style: {
+      fontSize: 11,
+      lineHeight: 1.35,
+      width: "100%",
+      overflow: "hidden",
+      whiteSpace: "nowrap",
+      textAlign: long ? "left" : "center",
+      WebkitMaskImage: fade,
+      maskImage: fade
+    }
+  }, text);
+}
 const tkChip = on => ({
   fontSize: 12,
   borderRadius: 14,
@@ -1853,11 +1921,11 @@ const tkChip = on => ({
 const keepFocus = e => e.preventDefault(); // タップしてもキーボードを閉じない
 
 // ブックマークや固定と同じ、角の丸い線のアイコン
-function SoftCheck(_ref16) {
+function SoftCheck(_ref17) {
   let {
     size = 12,
     color = "#00000077"
-  } = _ref16;
+  } = _ref17;
   return /*#__PURE__*/React.createElement("svg", {
     width: size,
     height: size,
@@ -1875,10 +1943,10 @@ function SoftCheck(_ref16) {
     d: "M5 13c1.8 1.4 3 2.8 4 4.5L19 6.5"
   }));
 }
-function CheckMark(_ref17) {
+function CheckMark(_ref18) {
   let {
     on
-  } = _ref17;
+  } = _ref18;
   return /*#__PURE__*/React.createElement("span", {
     style: {
       width: 20,
@@ -1951,12 +2019,12 @@ function useTouchLock(ref) {
     };
   }, []);
 }
-function TalkSheet(_ref18) {
+function TalkSheet(_ref19) {
   let {
     title,
     onClose,
     children
-  } = _ref18;
+  } = _ref19;
   const box = useViewportBox();
   const ref = useRef(null);
   useTouchLock(ref);
@@ -2025,12 +2093,12 @@ function TalkSheet(_ref18) {
     }
   }, children)));
 }
-function ConfirmDelete(_ref19) {
+function ConfirmDelete(_ref20) {
   let {
     onDelete,
     onClose,
     note = "ごみ箱に移動します"
-  } = _ref19;
+  } = _ref20;
   return /*#__PURE__*/React.createElement("div", {
     onClick: onClose,
     style: {
@@ -2082,11 +2150,11 @@ function ConfirmDelete(_ref19) {
     style: tkBtn
   }, "キャンセル"))));
 }
-function TalkRoomIcon(_ref20) {
+function TalkRoomIcon(_ref21) {
   let {
     room,
     byId
-  } = _ref20;
+  } = _ref21;
   const list = room.memberIds.map(id => byId[id]).filter(Boolean).slice(0, 4);
   if (list.length <= 1) return list[0] ? /*#__PURE__*/React.createElement(Avatar, {
     alter: list[0],
@@ -2119,7 +2187,7 @@ function TalkRoomIcon(_ref20) {
 }
 
 // ---- 吹き出し ----
-const TalkBubble = React.memo(function TalkBubble(_ref21) {
+const TalkBubble = React.memo(function TalkBubble(_ref22) {
   let {
     m,
     who,
@@ -2132,7 +2200,7 @@ const TalkBubble = React.memo(function TalkBubble(_ref21) {
     picked,
     onTap,
     onQuoteTap
-  } = _ref21;
+  } = _ref22;
   const st = room.style;
   const {
     bg,
@@ -2268,10 +2336,10 @@ const TalkBubble = React.memo(function TalkBubble(_ref21) {
     }
   }, m.bookmarked && /*#__PURE__*/React.createElement(BookmarkMark, null), !st.hideTime && formatTime(m.ts)))));
 });
-function TalkDate(_ref22) {
+function TalkDate(_ref23) {
   let {
     ts
-  } = _ref22;
+  } = _ref23;
   const line = /*#__PURE__*/React.createElement("div", {
     style: {
       flex: 1,
@@ -2296,13 +2364,13 @@ function TalkDate(_ref22) {
 }
 
 // 話者の横並び。1タップで切り替え
-function SpeakerStrip(_ref23) {
+function SpeakerStrip(_ref24) {
   let {
     list,
     activeId,
     onPick,
     extra
-  } = _ref23;
+  } = _ref24;
   const ref = useRef(null);
   useEffect(() => {
     // 人数が多いとき、選択中の話者が見える位置まで寄せておく
@@ -2363,15 +2431,81 @@ function readDrafts() {
 }
 const heldImages = {}; // 送信前の画像の並び。ルームを出入りしても残す（アプリを閉じると消える）
 const DISCARD_TEXT = "書きかけの内容があります。破棄して続けますか？";
-const askDiscard = (dirty, close) => () => {
-  if (!dirty || window.confirm(DISCARD_TEXT)) close();
+let showAsk = null; // AskLayerが画面にあるあいだだけ入る
+const ask = (text, yes, run) => {
+  if (showAsk) showAsk({
+    text,
+    yes,
+    run
+  });
 };
+const ifDiscard = (dirty, run) => {
+  if (dirty) ask(DISCARD_TEXT, "破棄する", run);else run();
+};
+const askDiscard = (dirty, close) => () => ifDiscard(dirty, close);
+function AskLayer() {
+  const [q, setQ] = useState(null);
+  useEffect(() => {
+    showAsk = setQ;
+    return () => {
+      showAsk = null;
+    };
+  }, []);
+  if (!q) return null;
+  return /*#__PURE__*/React.createElement("div", {
+    onClick: () => setQ(null),
+    style: {
+      position: "fixed",
+      inset: 0,
+      background: "#00000066",
+      zIndex: 3000,
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      padding: 24
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    role: "alertdialog",
+    "aria-label": "確認",
+    onClick: e => e.stopPropagation(),
+    style: {
+      background: "#fbfaf8",
+      borderRadius: 18,
+      padding: "22px 18px 18px",
+      width: "100%",
+      maxWidth: 290,
+      textAlign: "center"
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 13,
+      color: "#2d2a3a",
+      lineHeight: 1.7,
+      marginBottom: 18
+    }
+  }, q.text), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      justifyContent: "center",
+      gap: 8
+    }
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: () => {
+      setQ(null);
+      q.run();
+    },
+    style: tkBtnMain
+  }, q.yes), /*#__PURE__*/React.createElement("button", {
+    onClick: () => setQ(null),
+    style: tkBtn
+  }, "戻る"))));
+}
 const packTalkImages = list => ({
   ...packImages(list),
   imgW: list[0] ? list[0].w : null,
   imgH: list[0] ? list[0].h : null
 });
-function TalkComposer(_ref24) {
+function TalkComposer(_ref25) {
   let {
     room,
     speakers,
@@ -2383,7 +2517,7 @@ function TalkComposer(_ref24) {
     onNoteClose,
     kb,
     focusKey
-  } = _ref24;
+  } = _ref25;
   const [text, setText] = useState(() => readDrafts()[room.id] || "");
   const images = useImages(() => heldImages[room.id] || [], 1000, 0.7),
     pics = images.list;
@@ -2562,14 +2696,14 @@ function TalkComposer(_ref24) {
     }
   }, "送信")));
 }
-function TalkEditSheet(_ref25) {
+function TalkEditSheet(_ref26) {
   let {
     m,
     speakers,
     onSave,
     onDelete,
     onClose
-  } = _ref25;
+  } = _ref26;
   const origTs = tsToLocalInput(m.ts);
   const [alterId, setAlterId] = useState(m.alterId);
   const [text, setText] = useState(m.text || "");
@@ -2681,7 +2815,7 @@ function TalkEditSheet(_ref25) {
 }
 
 // ---- ルームの作成・設定 ----
-function TalkRoomSheet(_ref26) {
+function TalkRoomSheet(_ref27) {
   let {
     room,
     isNew,
@@ -2689,7 +2823,7 @@ function TalkRoomSheet(_ref26) {
     onSave,
     onDelete,
     onClose
-  } = _ref26;
+  } = _ref27;
   const [f, setF] = useState(room);
   const [tab, setTab] = useState("members");
   const [confirming, setConfirming] = useState(false);
@@ -2897,8 +3031,8 @@ function TalkRoomSheet(_ref26) {
       display: "flex",
       gap: 6
     }
-  }, [["hideName", "名前"], ["hideIcon", "アイコン"], ["hideTime", "時刻"]].map(_ref27 => {
-    let [k, l] = _ref27;
+  }, [["hideName", "名前"], ["hideIcon", "アイコン"], ["hideTime", "時刻"]].map(_ref28 => {
+    let [k, l] = _ref28;
     return /*#__PURE__*/React.createElement("button", {
       key: k,
       "aria-pressed": !st[k],
@@ -2984,14 +3118,14 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 const TALK_IMAGE_H = 1400; // 書き出し画像1枚の高さの目安。超えたら次の画像に分ける
-async function renderTalkImages(_ref28) {
+async function renderTalkImages(_ref29) {
   let {
     room,
     title,
     list,
     byId,
     liveById
-  } = _ref28;
+  } = _ref29;
   const W = 390,
     PAD = 16,
     AV = 36,
@@ -3229,14 +3363,14 @@ async function renderTalkImages(_ref28) {
           ctx.save();
           roundRect(ctx, at(b.im.w), iyy, b.im.w, b.im.h, 12);
           ctx.clip();
-          b.im.cells.forEach(_ref29 => {
+          b.im.cells.forEach(_ref30 => {
             let {
               el,
               x,
               y: cy,
               w,
               h
-            } = _ref29;
+            } = _ref30;
             // はみ出す分は中央で切り抜く
             const s = Math.max(w / el.width, h / el.height),
               sw = w / s,
@@ -3299,14 +3433,14 @@ async function renderTalkImages(_ref28) {
     type
   };
 }
-function talkToText(_ref30) {
+function talkToText(_ref31) {
   let {
     list,
     byId,
     format,
     withTime,
     title
-  } = _ref30;
+  } = _ref31;
   const out = title ? [title, ""] : [];
   let day = null;
   list.forEach(m => {
@@ -3322,7 +3456,7 @@ function talkToText(_ref30) {
   });
   return out.join("\n");
 }
-function TalkExportSheet(_ref31) {
+function TalkExportSheet(_ref32) {
   let {
     room,
     title,
@@ -3332,7 +3466,7 @@ function TalkExportSheet(_ref31) {
     onPickRange,
     onClearRange,
     onClose
-  } = _ref31;
+  } = _ref32;
   const [kind, setKind] = useState("image");
   const [withTitle, setWithTitle] = useState(true);
   const [format, setFormat] = useState("script");
@@ -3553,7 +3687,7 @@ function TalkExportSheet(_ref31) {
 }
 
 // 発言をタップしたときのメニュー。右上のメニューと同じ形で、発言のすぐ下（入らなければ上）に出す
-function TalkMessageMenu(_ref32) {
+function TalkMessageMenu(_ref33) {
   let {
     title,
     rect,
@@ -3561,7 +3695,7 @@ function TalkMessageMenu(_ref32) {
     box,
     items,
     onClose
-  } = _ref32;
+  } = _ref33;
   const ref = useRef(null);
   const [top, setTop] = useState(null);
   React.useLayoutEffect(() => {
@@ -3611,8 +3745,8 @@ function TalkMessageMenu(_ref32) {
       textOverflow: "ellipsis",
       whiteSpace: "nowrap"
     }
-  }, title), items.filter(Boolean).map(_ref33 => {
-    let [label, fn] = _ref33;
+  }, title), items.filter(Boolean).map(_ref34 => {
+    let [label, fn] = _ref34;
     return /*#__PURE__*/React.createElement("button", {
       key: label,
       role: "menuitem",
@@ -3635,10 +3769,10 @@ function TalkMessageMenu(_ref32) {
     }, label);
   })));
 }
-function SaveErrorNote(_ref34) {
+function SaveErrorNote(_ref35) {
   let {
     onBackup
-  } = _ref34;
+  } = _ref35;
   return /*#__PURE__*/React.createElement("div", {
     role: "alert",
     style: {
@@ -3669,7 +3803,7 @@ function SaveErrorNote(_ref34) {
 }
 
 // ---- ルーム画面 ----
-function TalkRoom(_ref35) {
+function TalkRoom(_ref36) {
   let {
     room,
     msgs,
@@ -3680,7 +3814,7 @@ function TalkRoom(_ref35) {
     onBack,
     onSettings,
     saveNote
-  } = _ref35;
+  } = _ref36;
   const box = useViewportBox();
   const rootRef = useRef(null);
   useTouchLock(rootRef);
@@ -4182,10 +4316,10 @@ function TalkRoom(_ref35) {
 }
 
 // ---- トーク一覧のタブ ----
-function TalkNotReady(_ref36) {
+function TalkNotReady(_ref37) {
   let {
     status
-  } = _ref36;
+  } = _ref37;
   return /*#__PURE__*/React.createElement("div", {
     style: {
       padding: "50px 24px",
@@ -4196,14 +4330,14 @@ function TalkNotReady(_ref36) {
     }
   }, status === "loading" ? "読み込み中…" : "トークのデータを読み込めませんでした。アプリを完全に閉じて、開き直してください。保存済みのデータは変更していません。");
 }
-function TalkTab(_ref37) {
+function TalkTab(_ref38) {
   let {
     store,
     alters,
     byId,
     onOpen,
     onSheet
-  } = _ref37;
+  } = _ref38;
   const {
     talk,
     setTalk,
@@ -4337,7 +4471,7 @@ function TalkTab(_ref37) {
 }
 
 // ---- ルーム画面と設定。どのタブの上にも重ねて開ける（閉じると元の場所に戻る） ----
-function TalkLayer(_ref38) {
+function TalkLayer(_ref39) {
   let {
     store,
     alters,
@@ -4347,7 +4481,7 @@ function TalkLayer(_ref38) {
     sheet,
     setSheet,
     saveNote
-  } = _ref38;
+  } = _ref39;
   const {
     talk,
     setTalk
@@ -4425,7 +4559,7 @@ function TalkLayer(_ref38) {
   }));
 }
 
-// iPhoneでは16px未満の入力欄を押すと画面が自動で拡大され、トーク画面の配置が崩れる。開いている間だけ抑える
+// iPhoneでは16px未満の入力欄を押すと画面が自動で拡大され、トーク画面の配置が崩れ、グループの編集では押しにくくなる。開いている間だけ抑える
 function useNoAutoZoom(active) {
   useEffect(() => {
     const ios = /iP(hone|ad|od)/.test(navigator.userAgent) || /Mac/.test(navigator.userAgent) && navigator.maxTouchPoints > 1;
@@ -4440,12 +4574,12 @@ function useNoAutoZoom(active) {
 }
 
 // ---- ごみ箱に出すトークの項目 ----
-function TalkTrash(_ref39) {
+function TalkTrash(_ref40) {
   let {
     store,
     alters,
     fmtExpire
-  } = _ref39;
+  } = _ref40;
   const {
     talk,
     setTalk
@@ -4599,7 +4733,7 @@ function TalkTrash(_ref39) {
 }
 
 // 設定画面の一覧。チェックで表示・非表示、▲▼で並べ替え
-function OrderList(_ref40) {
+function OrderList(_ref41) {
   let {
     items,
     value,
@@ -4609,7 +4743,7 @@ function OrderList(_ref40) {
     name,
     extra,
     resetLabel = "初期の並びに戻す"
-  } = _ref40;
+  } = _ref41;
   // extra: 項目の下に出す選択
   const move = (i, dir) => onChange(v => {
     const order = [...v.order],
@@ -4703,11 +4837,11 @@ function OrderList(_ref40) {
 
 // 円グラフ。区切りの上に短い名前、下に件数と割合の一覧を出す（色だけに頼らない）
 // rows: [{ key, label, short, color, count }] 一覧の順に、真上から時計回りに並ぶ
-function PieView(_ref41) {
+function PieView(_ref42) {
   let {
     rows,
     columns = 1
-  } = _ref41;
+  } = _ref42;
   const R = 80,
     total = rows.reduce((n, r) => n + r.count, 0);
   const at = (share, d) => {
@@ -4827,10 +4961,10 @@ function useRememberedOpen(name) {
 }
 
 // depsが変わったときだけ中身を描き直す
-const Frozen = React.memo(_ref42 => {
+const Frozen = React.memo(_ref43 => {
   let {
     render
-  } = _ref42;
+  } = _ref43;
   return render();
 }, (a, b) => a.deps.length === b.deps.length && a.deps.every((d, i) => d === b.deps[i]));
 function App() {
@@ -4843,6 +4977,21 @@ function App() {
   const barColor = (key, color) => statsGray.includes(key) ? GRAY_BAR : color;
   const statsShown = statsOrder.filter(k => !statsHidden.includes(k));
   const [trash, setTrash] = useState([]); // { post, deletedAt } kept for 1 day
+  const [groups, setGroups] = useState([]); // { id, name, members: [メンバーのid] }
+  const [filterHidden, setFilterHidden] = useState([]);
+  const [groupsOn, setGroupsOn] = useState(true); // オフの間は隠すだけで、グループは残す
+  const [groupForm, setGroupForm] = useState(null); // 作成・編集中のグループ { id（新規はnull）, name, members }
+  const [groupMenu, setGroupMenu] = useState(false);
+  const [confirmGroup, setConfirmGroup] = useState(null); // 削除の確認
+  const [groupId, setGroupId] = useState(() => {
+    try {
+      return localStorage.getItem(GROUP_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const group = groupsOn && groups.find(g => g.id === groupId) || null; // 選んでいたグループがなくなったら「すべて」に戻る
+  const groupAlters = group ? alters.filter(a => group.members.includes(a.id)) : alters;
   const [activeAlterId, setActiveAlterId] = useState(null);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState(false);
@@ -4899,7 +5048,6 @@ function App() {
   const [pendingImport, setPendingImport] = useState(null); // 確認待ちの復元データ
   const [updateReady, setUpdateReady] = useState(false);
   const unsaved = useRef({}); // 書きかけのものがあるか（投稿・返信・メンバーの編集）
-  const discardOk = dirty => !dirty || window.confirm(DISCARD_TEXT);
   useEffect(() => {
     const on = () => setUpdateReady(true);
     window.addEventListener("jinkaku-update", on);
@@ -4911,6 +5059,9 @@ function App() {
   const [imageOnly, setImageOnly] = useState(false);
   const [switchOnly, setSwitchOnly] = useState(false);
   const [pollOnly, setPollOnly] = useState(false);
+  const [selectedGroup, setSelectedGroup] = useState(null);
+  const [groupFilterExpanded, toggleGroupFilter] = useRememberedOpen("filter-group");
+  const filterGroup = groupsOn && groups.find(g => g.id === selectedGroup) || null; // 機能をオフにしたら絞り込みも外れる
   const [memberFilterExpanded, toggleMemberFilter] = useRememberedOpen("filter-member");
   const [selectedDate, setSelectedDate] = useState(null); // "YYYY-MM-DD"
   const [calendarMonth, setCalendarMonth] = useState(() => {
@@ -4937,7 +5088,7 @@ function App() {
   const [talkOnly, setTalkOnly] = useState(false);
   const [tagFilterExpanded, toggleTagFilter] = useRememberedOpen("filter-tag");
   const [resultLimit, setResultLimit] = useState(100);
-  useNoAutoZoom(tab === "talk" || !!talkOpen || !!talkSheet);
+  useNoAutoZoom(tab === "members" && groupsOn && !!groupForm || tab === "talk" || !!talkOpen || !!talkSheet);
   const talkById = React.useMemo(() => {
     const o = {};
     Object.keys(talk.ghosts).forEach(id => {
@@ -5028,9 +5179,12 @@ function App() {
   }, [posts, alters]);
   // 投稿とトークを合わせた一覧（統計では両方を「記録」と数える。メンバー一覧の件数は投稿のみ）
   const searchEntries = React.useMemo(() => talkEntries.length ? [...allEntries, ...talkEntries].sort((a, b) => b.ts - a.ts) : allEntries, [allEntries, talkEntries]);
-  useEffect(() => setResultLimit(100), [searchQuery, selectedTag, selectedMember, selectedDate, imageOnly, switchOnly, pollOnly, talkOnly, tab]);
+  useEffect(() => setResultLimit(100), [searchQuery, selectedTag, selectedMember, selectedGroup, selectedDate, imageOnly, switchOnly, pollOnly, talkOnly, tab]);
   const mainValue = React.useMemo(() => ({
     alters,
+    groups,
+    groupsOn,
+    filterHidden,
     posts,
     statsOrder,
     statsHidden,
@@ -5038,13 +5192,16 @@ function App() {
     statsGray,
     trash,
     menu
-  }), [alters, posts, statsOrder, statsHidden, statsPie, statsGray, trash, menu]);
+  }), [alters, groups, groupsOn, filterHidden, posts, statsOrder, statsHidden, statsPie, statsGray, trash, menu]);
   const mainSync = useSynced({
     value: mainValue,
     ready: loaded,
     ops: MAIN_OPS,
     apply: v => {
       setAlters(v.alters);
+      setGroups(v.groups);
+      setGroupsOn(v.groupsOn);
+      setFilterHidden(v.filterHidden);
       setPosts(v.posts);
       setStatsOrder(v.statsOrder);
       setStatsHidden(v.statsHidden);
@@ -5073,14 +5230,17 @@ function App() {
   }, [loaded]);
   useEffect(() => {
     let cancelled = false;
-    loadInitialState().then(_ref43 => {
+    loadInitialState().then(_ref44 => {
       let {
         state: data,
         rev
-      } = _ref43;
+      } = _ref44;
       if (cancelled) return;
       mainSync.start(data, rev);
       setAlters(data.alters);
+      setGroups(data.groups);
+      setGroupsOn(data.groupsOn);
+      setFilterHidden(data.filterHidden);
       setPosts(data.posts);
       setStatsOrder(data.statsOrder);
       setStatsHidden(data.statsHidden);
@@ -5153,6 +5313,10 @@ function App() {
       }
     } catch {}
   }, [draft, draftTags, draftImages.list, quoting, pollEnabled, pollOptions, activeAlterId, loaded]);
+  useEffect(() => {
+    // 投稿するメンバーが選択中のグループにいないときは、グループの先頭のメンバーにする
+    if (group && groupAlters.length && !groupAlters.some(a => a.id === activeAlterId)) setActiveAlterId(groupAlters[0].id);
+  }, [group, alters, activeAlterId]);
 
   // Purge trash items older than 1 day (checked when trash changes)
   useEffect(() => {
@@ -5210,7 +5374,9 @@ function App() {
     const p = editingPostId && posts.find(x => x.id === editingPostId),
       a = editingId && alters.find(x => x.id === editingId);
     const r = editingReplyKey && posts.flatMap(x => (x.replies || []).map(y => [`${x.id}-${y.id}`, y])).find(x => x[0] === editingReplyKey);
+    const g0 = groupForm && groups.find(g => g.id === groupForm.id);
     unsaved.current = {
+      group: !!groupForm && (groupForm.name !== (g0 ? g0.name : "") || [...groupForm.members].sort().join() !== (g0 ? [...g0.members].sort().join() : "")),
       post: !!p && (editPostDraft !== p.content || editPostTags !== (p.tags || []).join(" ") || editImages.busy || !sameImages(editImages.list, imagesOf(p))),
       reply: !!replyingTo && !!replyDraft.trim(),
       editReply: !!r && editReplyDraft !== r[1].content,
@@ -5240,6 +5406,7 @@ function App() {
     if (talkOnly && e.kind !== "talk") return false;
     if (selectedTag && !(e.tags || []).includes(selectedTag)) return false;
     if (selectedMember && e.alterId !== selectedMember) return false;
+    if (filterGroup && !filterGroup.members.includes(e.alterId)) return false;
     if (selectedDate && dateKey(e.ts) !== selectedDate) return false;
     if (imageOnly && !e.image) return false;
     if (switchOnly && !e.isSwitch) return false;
@@ -5256,7 +5423,7 @@ function App() {
     }
     return true;
   });
-  const hasActiveFilter = !!(q || selectedTag || selectedMember || selectedDate || imageOnly || switchOnly || pollOnly || talkOnly);
+  const hasActiveFilter = !!(q || selectedTag || selectedMember || filterGroup || selectedDate || imageOnly || switchOnly || pollOnly || talkOnly);
 
   // Year options for the calendar selector: span post years + current + a small margin
   const nowYear = new Date().getFullYear();
@@ -5549,13 +5716,14 @@ function App() {
   }
   function startEditPost(p) {
     setPostMenuOpenId(null);
-    if (!discardOk(unsaved.current.post || unsaved.current.reply)) return;
-    setEditingPostId(p.id);
-    setEditPostDraft(p.content);
-    setEditPostTags((p.tags || []).join(" "));
-    editImages.reset(imagesOf(p));
-    setReplyingTo(null);
-    setPostMenuOpenId(null);
+    ifDiscard(unsaved.current.post || unsaved.current.reply, () => {
+      setEditingPostId(p.id);
+      setEditPostDraft(p.content);
+      setEditPostTags((p.tags || []).join(" "));
+      editImages.reset(imagesOf(p));
+      setReplyingTo(null);
+      setPostMenuOpenId(null);
+    });
   }
   function cancelEditPost() {
     setEditingPostId(null);
@@ -5583,10 +5751,11 @@ function App() {
       setReplyingTo(null);
       setReplyDraft("");
     } else {
-      if (!discardOk(unsaved.current.reply)) return;
-      setReplyingTo(postId);
-      setReplyDraft("");
-      setReplyAlterId(activeAlterId);
+      ifDiscard(unsaved.current.reply, () => {
+        setReplyingTo(postId);
+        setReplyDraft("");
+        setReplyAlterId(activeAlterId);
+      });
     }
   }
   function sendReply(postId) {
@@ -5641,10 +5810,11 @@ function App() {
   }
   function startEditReply(postId, r) {
     setReplyMenuOpenKey(null);
-    if (!discardOk(unsaved.current.editReply)) return;
-    setEditingReplyKey(`${postId}-${r.id}`);
-    setEditReplyDraft(r.content);
-    setReplyMenuOpenKey(null);
+    ifDiscard(unsaved.current.editReply, () => {
+      setEditingReplyKey(`${postId}-${r.id}`);
+      setEditReplyDraft(r.content);
+      setReplyMenuOpenKey(null);
+    });
   }
   function cancelEditReply() {
     setEditingReplyKey(null);
@@ -5662,11 +5832,12 @@ function App() {
     cancelEditReply();
   }
   function startEdit(alter) {
-    if (!discardOk(unsaved.current.member)) return;
-    setConfirmDeleteAlterId(null);
-    setEditingId(alter.id);
-    setEditForm({
-      ...alter
+    ifDiscard(unsaved.current.member, () => {
+      setConfirmDeleteAlterId(null);
+      setEditingId(alter.id);
+      setEditForm({
+        ...alter
+      });
     });
   }
   function saveEdit() {
@@ -5741,6 +5912,85 @@ function App() {
     setSelectedMember(id => id === alterId ? null : id); // 検索で選んでいたら外す
   }
 
+  function toggleFilterItem(k) {
+    // 隠すときは、かけている絞り込みも外す
+    const hide = !filterHidden.includes(k);
+    setFilterHidden(v => hide ? [...v, k] : v.filter(x => x !== k));
+    if (!hide) return;
+    if (k === "member") setSelectedMember(null);
+    if (k === "group") setSelectedGroup(null);
+    if (k === "tag") setSelectedTag(null);
+    if (k === "other") {
+      setSwitchOnly(false);
+      setTalkOnly(false);
+      setImageOnly(false);
+      setPollOnly(false);
+    }
+  }
+  function pickGroup(id) {
+    setGroupId(id);
+    setGroupMenu(false);
+    try {
+      if (id) localStorage.setItem(GROUP_KEY, id);else localStorage.removeItem(GROUP_KEY);
+    } catch {}
+  }
+  function openGroupForm(g) {
+    // 同じグループをもう一度タップすると閉じる
+    ifDiscard(unsaved.current.group, () => {
+      setGroupForm(f => g && f && f.id === g.id ? null : g ? {
+        id: g.id,
+        name: g.name,
+        members: g.members
+      } : {
+        id: null,
+        name: "",
+        members: []
+      });
+    });
+  }
+  function saveGroup() {
+    const {
+        id,
+        members
+      } = groupForm,
+      name = groupForm.name.trim();
+    if (!name) return;
+    setGroups(prev => id ? prev.map(g => g.id === id ? {
+      ...g,
+      name,
+      members
+    } : g) : [...prev, {
+      id: uid(),
+      name,
+      members
+    }]);
+    setGroupForm(null);
+  }
+  function moveGroup(id, dir) {
+    setGroups(prev => {
+      const i = prev.findIndex(g => g.id === id),
+        j = i + dir;
+      if (i < 0 || j < 0 || j >= prev.length) return prev;
+      const next = [...prev];
+      [next[i], next[j]] = [next[j], next[i]];
+      return next;
+    });
+  }
+  function deleteGroup(g) {
+    const now = groups.find(x => x.id === g.id);
+    setGroups(prev => prev.filter(x => x.id !== g.id));
+    if (now) setTrash(t => [{
+      type: "group",
+      group: now,
+      deletedAt: Date.now()
+    }, ...t]);
+    setGroupForm(null);
+    setConfirmGroup(null);
+  }
+  function restoreGroup(entry) {
+    setGroups(prev => prev.some(g => g.id === entry.group.id) ? prev : [...prev, entry.group]);
+    setTrash(prev => prev.filter(t => t !== entry));
+  }
   function restoreMemberFromTrash(memberId) {
     const item = trash.find(t => t.type === "member" && t.member.id === memberId);
     if (item) {
@@ -5767,8 +6017,9 @@ function App() {
     setShowAdd(false);
   }
   function reloadApp() {
-    if (saveError && !window.confirm("最新の内容をまだ保存できていません。更新すると失われます。続けますか？")) return;
-    if (discardOk(Object.values(unsaved.current).some(Boolean) || Object.keys(heldImages).length > 0 || showAdd && !!addForm.name.trim())) window.location.reload();
+    const dirty = Object.values(unsaved.current).some(Boolean) || Object.keys(heldImages).length > 0 || showAdd && !!addForm.name.trim();
+    const go = () => ifDiscard(dirty, () => window.location.reload());
+    if (saveError) ask("最新の内容をまだ保存できていません。更新すると失われます。続けますか？", "更新する", go);else go();
   }
   function markBackedUp() {
     const now = Date.now();
@@ -5785,6 +6036,9 @@ function App() {
     };
     const text = JSON.stringify({
       alters,
+      groups,
+      groupsOn,
+      filterHidden,
       posts,
       statsOrder,
       statsHidden,
@@ -5865,6 +6119,9 @@ function App() {
       talk: talkData
     } = pendingImport;
     setAlters(data.alters);
+    if (Array.isArray(raw.groups)) setGroups(data.groups);
+    if (Array.isArray(raw.filterHidden)) setFilterHidden(data.filterHidden);
+    if (typeof raw.groupsOn === "boolean") setGroupsOn(data.groupsOn);
     setPosts(data.posts);
     if (Array.isArray(raw.trash)) setTrash(data.trash);
     if (raw.menu) setMenu(data.menu);
@@ -5906,6 +6163,11 @@ function App() {
     setPendingImport(null);
     setImportMessage("");
     setAlters([]);
+    setGroups([]);
+    setGroupsOn(true);
+    setFilterHidden([]);
+    setGroupForm(null);
+    pickGroup(null);
     setPosts([]);
     setStatsOrder(DEFAULT_STATS_ORDER);
     setStatsHidden([]);
@@ -6189,7 +6451,11 @@ function App() {
     }) : null
   }), viewer && /*#__PURE__*/React.createElement(ImageViewer, _extends({}, viewer, {
     onClose: () => setViewer(null)
-  })), confirmEmpty && /*#__PURE__*/React.createElement(ConfirmDelete, {
+  })), /*#__PURE__*/React.createElement(AskLayer, null), confirmGroup && /*#__PURE__*/React.createElement(ConfirmDelete, {
+    note: "ごみ箱に移動します。メンバーや投稿は消えません",
+    onClose: () => setConfirmGroup(null),
+    onDelete: () => deleteGroup(confirmGroup)
+  }), confirmEmpty && /*#__PURE__*/React.createElement(ConfirmDelete, {
     note: "中身をすべて消します。元に戻せません",
     onClose: () => setConfirmEmpty(false),
     onDelete: () => {
@@ -6383,8 +6649,8 @@ function App() {
       overflow: "hidden",
       minWidth: 160
     }
-  }, menu.order.filter(k => !menu.hidden.includes(k)).map(k => MENU_ITEMS.find(x => x[0] === k)).map(_ref44 => {
-    let [k, l] = _ref44;
+  }, menu.order.filter(k => !menu.hidden.includes(k)).map(k => MENU_ITEMS.find(x => x[0] === k)).map(_ref45 => {
+    let [k, l] = _ref45;
     return /*#__PURE__*/React.createElement("button", {
       key: k,
       onClick: () => {
@@ -6410,15 +6676,123 @@ function App() {
       }
     }, l);
   }))))), tab === "timeline" && /*#__PURE__*/React.createElement("div", {
-    className: "strip",
     style: {
-      padding: "12px 16px",
-      overflowX: "auto",
+      position: "relative",
       display: "flex",
-      gap: 10,
       borderBottom: "1px solid #00000008"
     }
-  }, alters.map(a => /*#__PURE__*/React.createElement("button", {
+  }, groupsOn && /*#__PURE__*/React.createElement("div", {
+    style: {
+      flexShrink: 0,
+      padding: "12px 0 12px 14px",
+      display: "flex"
+    }
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: () => setGroupMenu(o => !o),
+    "aria-expanded": groupMenu,
+    "aria-label": `選択中のグループ：${group ? group.name : "すべて"}`,
+    style: groupTile(false)
+  }, /*#__PURE__*/React.createElement(GroupName, {
+    text: group ? group.name : "すべて"
+  })), groupMenu && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+    onClick: () => setGroupMenu(false),
+    style: {
+      position: "fixed",
+      inset: 0,
+      zIndex: 25
+    }
+  }), /*#__PURE__*/React.createElement("div", {
+    role: "group",
+    "aria-label": "グループを選ぶ",
+    style: {
+      position: "absolute",
+      top: "calc(100% - 6px)",
+      left: 14,
+      zIndex: 30,
+      background: "#fbfaf8",
+      borderRadius: 12,
+      border: "1px solid #00000012",
+      boxShadow: "0 8px 24px #00000022",
+      minWidth: 200,
+      maxWidth: "calc(100% - 32px)",
+      maxHeight: "55vh",
+      overflowY: "auto",
+      overscrollBehavior: "contain"
+    }
+  }, [{
+    id: null,
+    name: "すべて",
+    n: alters.length
+  }, ...groups.map(g => ({
+    id: g.id,
+    name: g.name,
+    n: alters.filter(a => g.members.includes(a.id)).length
+  }))].map(g => {
+    const on = g.id === (group ? group.id : null);
+    return /*#__PURE__*/React.createElement("button", {
+      key: g.id || "all",
+      onClick: () => pickGroup(g.id),
+      "aria-pressed": on,
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 8,
+        width: "100%",
+        textAlign: "left",
+        border: "none",
+        background: on ? "#00000008" : "transparent",
+        color: "#2d2a3a",
+        padding: "12px 14px",
+        fontSize: 14,
+        cursor: "pointer",
+        fontFamily: "inherit",
+        fontWeight: on ? 500 : 400
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        width: 14,
+        display: "inline-flex",
+        flexShrink: 0
+      }
+    }, on && /*#__PURE__*/React.createElement(SoftCheck, {
+      size: 14
+    })), /*#__PURE__*/React.createElement("span", {
+      style: {
+        flex: 1,
+        minWidth: 0,
+        wordBreak: "break-word"
+      }
+    }, g.name), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 11,
+        color: "#00000055",
+        flexShrink: 0
+      }
+    }, g.n, "人"));
+  }), groups.length === 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      padding: "4px 14px 12px",
+      fontSize: 11,
+      color: "#00000066",
+      lineHeight: 1.7
+    }
+  }, "グループはメンバー画面で作れます。")))), /*#__PURE__*/React.createElement("div", {
+    className: "strip",
+    style: {
+      flex: 1,
+      minWidth: 0,
+      padding: groupsOn ? "12px 16px 12px 10px" : "12px 16px",
+      overflowX: "auto",
+      display: "flex",
+      gap: 10
+    }
+  }, group && groupAlters.length === 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "#00000066",
+      padding: "8px 0"
+    }
+  }, "このグループにはメンバーがいません。"), groupAlters.map(a => /*#__PURE__*/React.createElement("button", {
     key: a.id,
     onClick: () => setActiveAlterId(a.id),
     style: {
@@ -6443,7 +6817,7 @@ function App() {
       color: activeAlterId === a.id ? a.color : "#00000099",
       whiteSpace: "nowrap"
     }
-  }, a.name)))), saveError && /*#__PURE__*/React.createElement(SaveErrorNote, {
+  }, a.name))))), saveError && /*#__PURE__*/React.createElement(SaveErrorNote, {
     onBackup: downloadBackup
   }), updateReady && /*#__PURE__*/React.createElement("div", {
     style: {
@@ -7737,7 +8111,7 @@ function App() {
       marginTop: 4,
       marginBottom: 14
     }
-  }), alters.length > 0 && /*#__PURE__*/React.createElement("div", {
+  }), !filterHidden.includes("member") && alters.length > 0 && /*#__PURE__*/React.createElement("div", {
     style: {
       marginBottom: 16
     }
@@ -7795,7 +8169,64 @@ function App() {
       alter: a,
       size: 20
     }), a.name);
-  }))), allTags.length > 0 && /*#__PURE__*/React.createElement("div", {
+  }))), groupsOn && !filterHidden.includes("group") && /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginBottom: 16
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+      marginBottom: groupFilterExpanded ? 8 : 0
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "#00000066"
+    }
+  }, "グループで絞り込み"), /*#__PURE__*/React.createElement("button", {
+    onClick: toggleGroupFilter,
+    "aria-label": groupFilterExpanded ? "グループの絞り込みを閉じる" : "グループの絞り込みを表示",
+    style: {
+      border: "none",
+      background: "transparent",
+      color: "#00000077",
+      fontSize: 12,
+      cursor: "pointer",
+      fontFamily: "inherit",
+      padding: 0
+    }
+  }, groupFilterExpanded ? "閉じる ▲" : "表示 ▼")), /*#__PURE__*/React.createElement("div", {
+    role: "group",
+    "aria-label": "グループで絞り込み",
+    style: {
+      display: groupFilterExpanded ? "flex" : "none",
+      flexWrap: "wrap",
+      gap: 6
+    }
+  }, groups.length === 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "#00000055"
+    }
+  }, "グループはまだありません。メンバー画面で作れます。"), groups.map(g => {
+    const on = selectedGroup === g.id;
+    return /*#__PURE__*/React.createElement("button", {
+      key: g.id,
+      onClick: () => setSelectedGroup(on ? null : g.id),
+      "aria-pressed": on,
+      style: {
+        ...tkChip(on),
+        maxWidth: "100%"
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        overflow: "hidden",
+        textOverflow: "ellipsis"
+      }
+    }, g.name));
+  }))), !filterHidden.includes("tag") && /*#__PURE__*/React.createElement("div", {
     style: {
       marginBottom: 16
     }
@@ -7829,7 +8260,12 @@ function App() {
       flexWrap: "wrap",
       gap: 6
     }
-  }, allTags.map(t => /*#__PURE__*/React.createElement("button", {
+  }, allTags.length === 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "#00000055"
+    }
+  }, "タグのついた投稿はまだありません。"), allTags.map(t => /*#__PURE__*/React.createElement("button", {
     key: t,
     onClick: () => setSelectedTag(prev => prev === t ? null : t),
     style: {
@@ -7843,7 +8279,7 @@ function App() {
       color: "#2d2a3a",
       fontWeight: selectedTag === t ? 500 : 400
     }
-  }, "#", t)))), /*#__PURE__*/React.createElement("div", {
+  }, "#", t)))), !filterHidden.includes("other") && /*#__PURE__*/React.createElement("div", {
     style: {
       marginBottom: 16
     }
@@ -7935,11 +8371,11 @@ function App() {
       marginBottom: 8
     }
   }, /*#__PURE__*/React.createElement("button", {
-    onClick: () => setCalendarMonth(_ref45 => {
+    onClick: () => setCalendarMonth(_ref46 => {
       let {
         y,
         m
-      } = _ref45;
+      } = _ref46;
       return m === 0 ? {
         y: y - 1,
         m: 11
@@ -8037,11 +8473,11 @@ function App() {
       color: "#00000080"
     }
   }, "月")), /*#__PURE__*/React.createElement("button", {
-    onClick: () => setCalendarMonth(_ref46 => {
+    onClick: () => setCalendarMonth(_ref47 => {
       let {
         y,
         m
-      } = _ref46;
+      } = _ref47;
       return m === 11 ? {
         y: y + 1,
         m: 0
@@ -8167,7 +8603,13 @@ function App() {
         padding: "3px 10px"
       }
     }, a.name);
-  })(), selectedTag && /*#__PURE__*/React.createElement("span", {
+  })(), filterGroup && /*#__PURE__*/React.createElement("span", {
+    style: {
+      background: "#00000008",
+      borderRadius: 12,
+      padding: "3px 10px"
+    }
+  }, filterGroup.name), selectedTag && /*#__PURE__*/React.createElement("span", {
     style: {
       background: "#00000008",
       borderRadius: 12,
@@ -8208,6 +8650,7 @@ function App() {
       setSearchQuery("");
       setSelectedTag(null);
       setSelectedMember(null);
+      setSelectedGroup(null);
       setSelectedDate(null);
       setImageOnly(false);
       setSwitchOnly(false);
@@ -8552,7 +8995,8 @@ function App() {
     }
   }, "ごみ箱を空にする")), (() => {
     const memberEntries = trash.filter(e => e.type === "member");
-    const postEntries = trash.filter(e => e.type !== "member");
+    const groupEntries = trash.filter(e => e.type === "group");
+    const postEntries = trash.filter(e => e.type !== "member" && e.type !== "group");
     const fmtExpire = deletedAt => {
       const ex = new Date(deletedAt + 24 * 60 * 60 * 1000);
       return `${ex.getMonth() + 1}月${ex.getDate()}日 ${String(ex.getHours()).padStart(2, "0")}:${String(ex.getMinutes()).padStart(2, "0")} に完全削除`;
@@ -8646,7 +9090,76 @@ function App() {
           fontFamily: "inherit"
         }
       }, "完全に削除"))));
-    })), /*#__PURE__*/React.createElement(TalkTrash, {
+    })), groupEntries.length > 0 && /*#__PURE__*/React.createElement("div", {
+      style: {
+        margin: "0 12px 12px",
+        border: "1px solid #00000012",
+        borderRadius: 14,
+        overflow: "hidden"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 11,
+        color: "#00000055",
+        padding: "10px 14px 8px",
+        fontWeight: 700
+      }
+    }, "削除されたグループ"), groupEntries.map(entry => /*#__PURE__*/React.createElement("div", {
+      key: `g-${entry.group.id}`,
+      style: {
+        padding: "12px 14px",
+        borderTop: "1px solid #00000008"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontWeight: 700,
+        fontSize: 13,
+        wordBreak: "break-word"
+      }
+    }, entry.group.name), /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: "#00000066",
+        marginTop: 4
+      }
+    }, alters.filter(a => entry.group.members.includes(a.id)).map(a => a.name).join("、") || "メンバーなし"), /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 10,
+        color: "#00000033",
+        marginTop: 6
+      }
+    }, fmtExpire(entry.deletedAt)), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 8,
+        marginTop: 8
+      }
+    }, /*#__PURE__*/React.createElement("button", {
+      onClick: () => restoreGroup(entry),
+      style: {
+        fontSize: 12,
+        padding: "5px 14px",
+        borderRadius: 10,
+        border: "1px solid #00000012",
+        background: "#00000006",
+        color: "#00000059",
+        fontWeight: 700,
+        cursor: "pointer",
+        fontFamily: "inherit"
+      }
+    }, "復元"), /*#__PURE__*/React.createElement("button", {
+      onClick: () => setTrash(prev => prev.filter(t => t !== entry)),
+      style: {
+        fontSize: 12,
+        padding: "5px 14px",
+        borderRadius: 12,
+        border: "1px solid #00000014",
+        background: "transparent",
+        color: "#00000066",
+        cursor: "pointer",
+        fontFamily: "inherit"
+      }
+    }, "完全に削除"))))), /*#__PURE__*/React.createElement(TalkTrash, {
       store: talkStore,
       alters: alters,
       fmtExpire: fmtExpire
@@ -9105,8 +9618,8 @@ function App() {
           fontSize: 11,
           color: "#00000066"
         }
-      }, [["多い", "many"], ["中間", "mid"], ["少ない", "few"]].map(_ref47 => {
-        let [l, k] = _ref47;
+      }, [["多い", "many"], ["中間", "mid"], ["少ない", "few"]].map(_ref48 => {
+        let [l, k] = _ref48;
         return /*#__PURE__*/React.createElement("span", {
           key: k,
           style: {
@@ -9137,11 +9650,11 @@ function App() {
           textAlign: "center"
         }
       }, "メンバー別の記録の割合（全", memberTotal, "件）"), statsPie.includes("members") ? /*#__PURE__*/React.createElement(PieView, {
-        rows: [...memberCounts.map(_ref48 => {
+        rows: [...memberCounts.map(_ref49 => {
           let {
             alter: a,
             count
-          } = _ref48;
+          } = _ref49;
           return {
             key: a.id,
             label: a.name,
@@ -9160,11 +9673,11 @@ function App() {
           flexDirection: "column",
           gap: 10
         }
-      }, memberCounts.map((_ref49, mi) => {
+      }, memberCounts.map((_ref50, mi) => {
         let {
           alter: a,
           count
-        } = _ref49;
+        } = _ref50;
         return /*#__PURE__*/React.createElement("div", {
           key: a.id,
           style: {
@@ -9458,7 +9971,165 @@ function App() {
     style: {
       padding: "8px 16px"
     }
-  }, /*#__PURE__*/React.createElement("button", {
+  }, groupsOn && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "#00000066",
+      margin: "4px 0 8px"
+    }
+  }, "グループ"), /*#__PURE__*/React.createElement("div", {
+    className: "strip",
+    role: "group",
+    "aria-label": "グループの一覧",
+    style: {
+      display: "flex",
+      gap: 8,
+      overflowX: "auto",
+      margin: "0 -16px",
+      padding: "0 16px 12px",
+      overscrollBehavior: "contain"
+    }
+  }, groups.map(g => {
+    const on = !!groupForm && groupForm.id === g.id;
+    return /*#__PURE__*/React.createElement("button", {
+      key: g.id,
+      onClick: () => openGroupForm(g),
+      "aria-expanded": on,
+      "aria-label": `グループ「${g.name}」を編集`,
+      style: groupTile(on)
+    }, /*#__PURE__*/React.createElement(GroupName, {
+      text: g.name
+    }));
+  }), /*#__PURE__*/React.createElement("button", {
+    onClick: () => openGroupForm(null),
+    "aria-label": "＋ グループを作る",
+    style: {
+      ...groupTile(false),
+      border: "1px dashed #00000022",
+      background: "transparent",
+      color: "#00000088",
+      fontSize: 11,
+      lineHeight: 1.5
+    }
+  }, "＋", /*#__PURE__*/React.createElement("br", null), "作る")), groupForm && (() => {
+    const at = groups.findIndex(g => g.id === groupForm.id),
+      g = groups[at];
+    return /*#__PURE__*/React.createElement("div", {
+      role: "group",
+      "aria-label": "グループの編集",
+      style: {
+        border: "1px solid #00000012",
+        borderRadius: 14,
+        background: "#fbfaf8",
+        padding: 14,
+        marginBottom: 14
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 13,
+        fontWeight: 700
+      }
+    }, groupForm.id ? "グループを編集" : "新しいグループ"), /*#__PURE__*/React.createElement("div", {
+      style: tkLabel
+    }, "グループ名"), /*#__PURE__*/React.createElement("input", {
+      value: groupForm.name,
+      onChange: e => {
+        const name = e.target.value;
+        setGroupForm(f => ({
+          ...f,
+          name
+        }));
+      },
+      "aria-label": "グループ名",
+      placeholder: "グループ名",
+      style: tkField
+    }), /*#__PURE__*/React.createElement("div", {
+      style: tkLabel
+    }, "メンバー（タップで選択）"), alters.length === 0 && /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: "#00000055"
+      }
+    }, "先にメンバーを追加してください。"), /*#__PURE__*/React.createElement("div", {
+      className: "taps",
+      style: {
+        display: "flex",
+        flexWrap: "wrap",
+        gap: 8
+      }
+    }, alters.map(a => {
+      const on = groupForm.members.includes(a.id);
+      return /*#__PURE__*/React.createElement("button", {
+        key: a.id,
+        "aria-pressed": on,
+        onMouseDown: keepFocus,
+        onClick: () => setGroupForm(f => ({
+          ...f,
+          members: on ? f.members.filter(x => x !== a.id) : [...f.members, a.id]
+        })),
+        style: {
+          ...tkChip(on),
+          minHeight: 36,
+          padding: "4px 12px 4px 6px",
+          borderRadius: 18,
+          fontSize: 13,
+          fontWeight: 400,
+          background: on ? `${a.color}22` : "#fbfaf8",
+          border: `1px solid ${on ? a.color : "#00000012"}`,
+          maxWidth: "100%"
+        }
+      }, /*#__PURE__*/React.createElement(Avatar, {
+        alter: a,
+        size: 24
+      }), /*#__PURE__*/React.createElement("span", {
+        style: {
+          overflow: "hidden",
+          textOverflow: "ellipsis"
+        }
+      }, a.name));
+    })), g && groups.length > 1 && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+      style: tkLabel
+    }, "並び順"), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 8
+      }
+    }, /*#__PURE__*/React.createElement("button", {
+      onClick: () => moveGroup(g.id, -1),
+      disabled: at === 0,
+      style: {
+        ...tkBtn,
+        color: at === 0 ? "#00000022" : "#00000077"
+      }
+    }, "◀ 前へ"), /*#__PURE__*/React.createElement("button", {
+      onClick: () => moveGroup(g.id, 1),
+      disabled: at === groups.length - 1,
+      style: {
+        ...tkBtn,
+        color: at === groups.length - 1 ? "#00000022" : "#00000077"
+      }
+    }, "次へ ▶"))), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        justifyContent: "flex-end",
+        gap: 8,
+        marginTop: 16
+      }
+    }, g && /*#__PURE__*/React.createElement("button", {
+      onClick: () => setConfirmGroup(g),
+      style: tkBtn
+    }, "削除"), /*#__PURE__*/React.createElement("button", {
+      onClick: saveGroup,
+      disabled: !groupForm.name.trim(),
+      style: {
+        ...tkBtnMain,
+        opacity: groupForm.name.trim() ? 1 : 0.4
+      }
+    }, "保存"), /*#__PURE__*/React.createElement("button", {
+      onClick: () => setGroupForm(null),
+      style: tkBtn
+    }, "キャンセル")));
+  })()), /*#__PURE__*/React.createElement("button", {
     onClick: () => {
       setShowAdd(true);
       if (!showAdd) setAddForm({
@@ -9532,7 +10203,7 @@ function App() {
       flexShrink: 0
     }
   }, /*#__PURE__*/React.createElement("button", {
-    onClick: () => editingId !== a.id ? startEdit(a) : discardOk(unsaved.current.member) && cancelEdit(),
+    onClick: () => editingId !== a.id ? startEdit(a) : ifDiscard(unsaved.current.member, cancelEdit),
     style: {
       ...tkBtn
     }
@@ -9650,6 +10321,92 @@ function App() {
     defaults: DEFAULT_MENU,
     locked: "settings"
   }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 28,
+      paddingTop: 18,
+      borderTop: "1px solid #00000010",
+      marginBottom: 6,
+      fontSize: 13,
+      fontWeight: 700,
+      color: "#2d2a3a"
+    }
+  }, "グループ機能"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "#00000066",
+      marginBottom: 10,
+      lineHeight: 1.7
+    }
+  }, "オフにすると、タイムラインの「選択中のグループ」とメンバー画面のグループが隠れます。作ったグループは消えません。"), /*#__PURE__*/React.createElement("div", {
+    role: "group",
+    "aria-label": "グループ機能",
+    style: {
+      display: "flex",
+      gap: 6
+    }
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: () => setGroupsOn(true),
+    "aria-pressed": groupsOn,
+    style: tkChip(groupsOn)
+  }, "オン"), /*#__PURE__*/React.createElement("button", {
+    onClick: () => {
+      ifDiscard(unsaved.current.group, () => {
+        setGroupForm(null);
+        setSelectedGroup(null);
+        setGroupsOn(false);
+      });
+    },
+    "aria-pressed": !groupsOn,
+    style: tkChip(!groupsOn)
+  }, "オフ")), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 28,
+      paddingTop: 18,
+      borderTop: "1px solid #00000010",
+      marginBottom: 6,
+      fontSize: 13,
+      fontWeight: 700,
+      color: "#2d2a3a"
+    }
+  }, "検索の絞り込み"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "#00000066",
+      marginBottom: 10,
+      lineHeight: 1.7
+    }
+  }, "検索画面に出す絞り込みを選べます。", !groupsOn && "「グループで絞り込み」は、グループ機能がオフの間は出ません。"), /*#__PURE__*/React.createElement("div", {
+    role: "group",
+    "aria-label": "検索の絞り込み"
+  }, FILTER_ITEMS.filter(_ref51 => {
+    let [k] = _ref51;
+    return groupsOn || k !== "group";
+  }).map(_ref52 => {
+    let [k, label] = _ref52;
+    const on = !filterHidden.includes(k);
+    return /*#__PURE__*/React.createElement("button", {
+      key: k,
+      onClick: () => toggleFilterItem(k),
+      "aria-pressed": on,
+      style: {
+        width: "100%",
+        display: "flex",
+        alignItems: "center",
+        gap: 10,
+        border: "none",
+        borderBottom: "1px solid #00000006",
+        background: "transparent",
+        textAlign: "left",
+        padding: "13px 0",
+        fontSize: 14,
+        color: on ? "#2d2a3a" : "#00000044",
+        cursor: "pointer",
+        fontFamily: "inherit"
+      }
+    }, /*#__PURE__*/React.createElement(CheckMark, {
+      on: on
+    }), label);
+  })), /*#__PURE__*/React.createElement("div", {
     style: {
       marginTop: 28,
       paddingTop: 18,
